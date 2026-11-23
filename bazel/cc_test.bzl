@@ -158,6 +158,7 @@ def ztest(
     # 4. Unified test suite
     native.test_suite(
         name = name,
+        tags = tags,
         tests = [
             ":" + name + "_sim",
             ":" + name + "_hw",
