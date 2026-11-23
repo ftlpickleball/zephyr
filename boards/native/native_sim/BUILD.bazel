@@ -104,7 +104,6 @@ zephyr_cc_library(
         "cmdline.c",
         "cpu_wait.c",
         "irq_handler.c",
-        "main_shim.cc",
         "misc.c",
         "nsi_if.c",
         "posix_arch_if.c",

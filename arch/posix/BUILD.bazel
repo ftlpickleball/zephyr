@@ -48,6 +48,7 @@ cc_library(
 zephyr_cc_library(
     name = "posix",
     srcs = [
+        "main_shim.cc",
         "//arch/posix/core:cpuhalt.c",
         "//arch/posix/core:fatal.c",
         "//arch/posix/core:irq.c",

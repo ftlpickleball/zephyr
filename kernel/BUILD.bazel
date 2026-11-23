@@ -31,11 +31,16 @@ cc_library(
         "fatal.c",
         "init.c",
         "kheap.c",
-        "main_weak.c",
         "mem_slab.c",
         "thread.c",
         "version.c",
     ] + select({
+        # On POSIX (native_sim), -Dmain=zephyr_app_main turns main_weak.c into
+        # a weak C zephyr_app_main that shadows //arch/posix's main_shim.cc
+        # C-to-C++ bridge when //kernel is whole-archived.
+        "@zephyr_kconfig//:CONFIG_ARCH_POSIX=true": [],
+        "//conditions:default": ["main_weak.c"],
+    }) + select({
         "//conditions:default": [],
         "@zephyr_kconfig//:CONFIG_MULTITHREADING=true": [
             "condvar.c",

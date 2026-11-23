@@ -429,8 +429,7 @@ cc_args(
 # zephyr_app_main when compiling the app sources, as the native
 # simulator code defines a main() which sets up the simulator. That
 # then calls zephyr_app_main(). This along with
-# boards/native/native_sim/main_shim.cc allows the binary to be built
-# and to run.
+# arch/posix/main_shim.cc allows the binary to be built and to run.
 cc_feature(
     name = "zephyr_app_main",
     args = [":zephyr_app_main_args"],
