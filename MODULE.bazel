@@ -16,8 +16,8 @@ bazel_dep(name = "pigweed")
 git_override(
     module_name = "pigweed",
     # ROLL: Warning: this is automatically updated by
-    # ROLL: https://cr-buildbucket.appspot.com/build/8664233856465807665
-    commit = "e8553e04e7ef5879a795fde3937f5f95c0197699",
+    # ROLL: https://cr-buildbucket.appspot.com/build/8664189048546321665
+    commit = "ad6ce375f6399ef42230b473858bdbab1ce78810",
     remote = "https://pigweed.googlesource.com/pigweed/pigweed",
 )
 
