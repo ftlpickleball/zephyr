@@ -56,11 +56,11 @@
 #error "__ICACHE_PRESENT and CONFIG_CPU_HAS_ICACHE are not set to the same value"
 #endif
 
-#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT != CONFIG_CPU_HAS_DCACHE)
+#if defined(__DCACHE_PRESENT) && (__DCACHE_PRESENT != defined(CONFIG_CPU_HAS_DCACHE))
 #error "__DCACHE_PRESENT and CONFIG_CPU_HAS_DCACHE are not set to the same value"
 #endif
 
-#if defined(__MVE_PRESENT) && (__MVE_PRESENT != CONFIG_ARMV8_1_M_MVEI)
+#if defined(__MVE_PRESENT) && (__MVE_PRESENT != defined(CONFIG_ARMV8_1_M_MVEI))
 #error "__MVE_PRESENT and CONFIG_ARMV8_1_M_MVEI are not set to the same value"
 #endif
 

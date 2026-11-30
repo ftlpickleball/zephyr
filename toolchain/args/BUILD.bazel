@@ -294,7 +294,6 @@ cc_args(
         "-Wno-error=redundant-decls",
         "-Wno-error=cast-qual",
         "-Wno-error=strict-prototypes",
-        "-Wno-vla-cxx-extension",
         "-Wno-error=missing-field-initializers",
         "-Wno-unused-parameter",
         "-Wno-unused-but-set-variable",
@@ -302,7 +301,11 @@ cc_args(
         "-Wno-error=pointer-sign",
         "-Wno-error=unused-function",
         "-Wno-error=unused-variable",
-    ],
+    ] + select({
+        # Clang-only; GCC notes it as unrecognized on any TU that warns.
+        "//toolchain:compiler_is_clang": ["-Wno-vla-cxx-extension"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_feature(

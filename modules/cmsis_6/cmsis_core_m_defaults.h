@@ -100,12 +100,21 @@ typedef enum {
 #define __ICACHE_PRESENT          CONFIG_CPU_HAS_ICACHE
 #endif
 
+/* Unset Kconfig bools are undefined, not 0: spell out 0 so -Wundef stays quiet. */
 #ifndef __DCACHE_PRESENT
-#define __DCACHE_PRESENT          CONFIG_CPU_HAS_DCACHE
+#ifdef CONFIG_CPU_HAS_DCACHE
+#define __DCACHE_PRESENT          1
+#else
+#define __DCACHE_PRESENT          0
+#endif
 #endif
 
 #ifndef __MVE_PRESENT
-#define __MVE_PRESENT             CONFIG_ARMV8_1_M_MVEI
+#ifdef CONFIG_ARMV8_1_M_MVEI
+#define __MVE_PRESENT             1
+#else
+#define __MVE_PRESENT             0
+#endif
 #endif
 
 #ifndef __SAUREGION_PRESENT
