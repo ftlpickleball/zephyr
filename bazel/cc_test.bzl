@@ -23,7 +23,7 @@ def zephyr_cc_test(**kw_args):
         **kw_args
     )
 
-def _zephyr_test_impl(ctx):
+def _zephyr_runner_test_impl(ctx):
     runner = ctx.attr.runner[DefaultInfo]
     script = ctx.actions.declare_file(ctx.label.name)
     ctx.actions.write(
@@ -43,20 +43,26 @@ exec "$runfiles/{runner}" "$@"
     )
     return [DefaultInfo(executable = script, runfiles = runfiles)]
 
-# A ztest runner: runs `runner` with the test's `args`, in which Bazel expands
-# $(rlocationpath) for `data`. `data` (the Zephyr binary) is built for the
-# board, the target platform, but the runner runs on the machine running the
-# test, so it's built for the exec platform, and its Python dependencies
-# resolve for that machine (e.g. rules_python picks its wheels), even when the
-# board is bare metal.
-_zephyr_test = rule(
-    implementation = _zephyr_test_impl,
+zephyr_runner_test = rule(
+    implementation = _zephyr_runner_test_impl,
+    doc = """Runs a host test runner against target-built Zephyr test artifacts.
+
+    Executes `runner` with the test's `args`, in which Bazel expands
+    `$(rlocationpath)` for `data`. `data` (for example, the Zephyr binary and
+    runner config) is built for the target platform (the board), while `runner`
+    is built for the exec platform so its host and Python dependencies resolve
+    for the machine running the test even when targeting a bare-metal board.
+    """,
     test = True,
     attrs = {
-        "data": attr.label_list(allow_files = True),
+        "data": attr.label_list(
+            allow_files = True,
+            doc = "Target-platform files and targets staged into runfiles for the runner.",
+        ),
         "runner": attr.label(
             cfg = "exec",
             default = Label("//bazel/tools/runners:ztest_runner_bin"),
+            doc = "Executable test runner built for the exec platform.",
             executable = True,
         ),
     },
@@ -98,7 +104,7 @@ def ztest(
     )
 
     # 2. Simulator test target (sandboxed, cached)
-    _zephyr_test(
+    zephyr_runner_test(
         name = name + "_sim",
         data = select({
             Label("//boards:sim"): [
@@ -127,7 +133,7 @@ def ztest(
     )
 
     # 3. Hardware test target (local, no-cache, exclusive)
-    _zephyr_test(
+    zephyr_runner_test(
         name = name + "_hw",
         data = select({
             Label("//boards:hw"): [
