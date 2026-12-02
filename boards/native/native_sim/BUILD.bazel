@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2024 The Pigweed Authors
 # SPDX-License-Identifier: Apache-2.0
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//bazel:cc.bzl", "zephyr_cc_library")
 load("//bazel:defs.bzl", "dts_cc_library", "dts_library")
@@ -98,6 +99,14 @@ cc_library(
     ],
 )
 
+selects.config_setting_group(
+    name = "msan_on_32bit",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_64BIT=false",
+        "@pigweed//pw_toolchain/host_clang:msan_enabled",
+    ],
+)
+
 zephyr_cc_library(
     name = "board_support",
     srcs = [
@@ -109,6 +118,10 @@ zephyr_cc_library(
         "posix_arch_if.c",
     ],
     local_defines = ["NO_POSIX_CHEATS"],
+    target_compatible_with = select({
+        ":msan_on_32bit": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
     deps = [
         ":board_support_headers",
         "//:native_simulator",
