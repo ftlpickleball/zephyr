@@ -227,6 +227,7 @@ class DownstreamIntegrationTest(unittest.TestCase):
         output_base: Path,
         args: list[str],
         extra_env: dict[str, str] | None = None,
+        check: bool = True,
     ) -> subprocess.CompletedProcess:
         cmd = ["bazelisk", f"--output_base={output_base}"]
         cmd.extend(args)
@@ -244,7 +245,7 @@ class DownstreamIntegrationTest(unittest.TestCase):
             text=True,
             check=False,
         )
-        if res.returncode != 0:
+        if check and res.returncode != 0:
             self.fail(
                 f"Command {cmd} failed with exit code {res.returncode}:\n"
                 f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
@@ -990,6 +991,100 @@ class DownstreamIntegrationTest(unittest.TestCase):
                     "//apps/main_app:main_app",
                 ],
             )
+
+    def test_09_check_init_priorities_rejects_inverted_order(self):
+        """Verifies ZephyrCheckInitPriorities fails on inverted device init priorities."""
+        self._ensure_baseline_built()
+        app_dir = self.checkout_a / "apps" / "main_app"
+        overlay_path = app_dir / "app.overlay"
+        main_c_path = app_dir / "src" / "main.c"
+        prj_conf_path = app_dir / "prj.conf"
+        orig_overlay = overlay_path.read_text(encoding="utf-8")
+        orig_main_c = main_c_path.read_text(encoding="utf-8")
+        orig_prj_conf = prj_conf_path.read_text(encoding="utf-8")
+
+        inverted_overlay = (
+            orig_overlay
+            + "\n/ {\n"
+            + "\ttest_gpio_0: gpio@ffff {\n"
+            + "\t\tgpio-controller;\n"
+            + "\t\t#gpio-cells = <0x2>;\n"
+            + '\t\tcompatible = "vnd,gpio-device";\n'
+            + '\t\tstatus = "okay";\n'
+            + "\t\treg = <0xffff 0x1000>;\n"
+            + "\t};\n"
+            + "\ttest_i2c: i2c@11112222 {\n"
+            + "\t\t#address-cells = <1>;\n"
+            + "\t\t#size-cells = <0>;\n"
+            + '\t\tcompatible = "vnd,i2c";\n'
+            + '\t\tstatus = "okay";\n'
+            + "\t\treg = <0x11112222 0x1000>;\n"
+            + "\t\tclock-frequency = <100000>;\n"
+            + "\t\ttest_dev_a: test-i2c-dev@10 {\n"
+            + '\t\t\tcompatible = "vnd,i2c-device";\n'
+            + '\t\t\tstatus = "okay";\n'
+            + "\t\t\treg = <0x10>;\n"
+            + "\t\t\tsupply-gpios = <&test_gpio_0 1 0>;\n"
+            + "\t\t};\n"
+            + "\t};\n"
+            + "};\n"
+        )
+        inverted_main_c = (
+            "#include <zephyr/device.h>\n"
+            + orig_main_c
+            + "\nstatic int init_prio_dummy(const struct device *dev) {\n"
+            + "\tARG_UNUSED(dev);\n"
+            + "\treturn 0;\n"
+            + "}\n"
+            + "DEVICE_DT_DEFINE(DT_INST(0, vnd_gpio_device), init_prio_dummy, NULL, NULL, NULL, PRE_KERNEL_1, 50, NULL);\n"
+            + "DEVICE_DT_DEFINE(DT_INST(0, vnd_i2c), init_prio_dummy, NULL, NULL, NULL, PRE_KERNEL_1, 50, NULL);\n"
+            + "DEVICE_DT_DEFINE(DT_INST(0, vnd_i2c_device), NULL, NULL, NULL, NULL, PRE_KERNEL_1, 49, NULL);\n"
+        )
+        qemu_plat = "--platforms=@zephyr//boards/qemu/cortex_m3:qemu_cortex_m3"
+        try:
+            _replace_file(overlay_path, inverted_overlay)
+            _replace_file(main_c_path, inverted_main_c)
+            _replace_file(
+                prj_conf_path, orig_prj_conf + "\nCONFIG_CHECK_INIT_PRIORITIES=y\n"
+            )
+            for target in (
+                "//apps/main_app:main_app",
+                "//apps/main_app:main_app.elf",
+                "//apps/main_app:main_app.bin",
+            ):
+                res = self._run_bazel(
+                    self.checkout_a,
+                    self.ob_a,
+                    ["build", qemu_plat, target],
+                    check=False,
+                )
+                combined = res.stdout + "\n" + res.stderr
+                self.assertNotEqual(
+                    res.returncode,
+                    0,
+                    f"Expected {target} to fail ZephyrCheckInitPriorities with inverted priorities",
+                )
+                self.assertIn("test-i2c-dev@10", combined)
+
+            # Disabling CONFIG_CHECK_INIT_PRIORITIES=n allows all three targets to build cleanly.
+            _replace_file(
+                prj_conf_path, orig_prj_conf + "\nCONFIG_CHECK_INIT_PRIORITIES=n\n"
+            )
+            self._run_bazel(
+                self.checkout_a,
+                self.ob_a,
+                [
+                    "build",
+                    qemu_plat,
+                    "//apps/main_app:main_app",
+                    "//apps/main_app:main_app.elf",
+                    "//apps/main_app:main_app.bin",
+                ],
+            )
+        finally:
+            _replace_file(overlay_path, orig_overlay)
+            _replace_file(main_c_path, orig_main_c)
+            _replace_file(prj_conf_path, orig_prj_conf)
 
 
 if __name__ == "__main__":

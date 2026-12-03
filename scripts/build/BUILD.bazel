@@ -97,6 +97,15 @@ py_binary(
 )
 
 py_binary(
+    name = "check_init_priorities",
+    srcs = ["check_init_priorities.py"],
+    deps = [
+        "//scripts/dts/python-devicetree:devicetree",
+        "@zephyr_pip_deps//pyelftools",
+    ],
+)
+
+py_binary(
     name = "file2hex",
     srcs = ["file2hex.py"],
 )
