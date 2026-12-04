@@ -176,12 +176,36 @@ board:
     - name: nrf52840
 """)
 
+        # 6. Test board with top-level revision block and revisions/ directory
+        board_dir_6 = Path(self.test_dir) / "board6"
+        (board_dir_6 / "revisions").mkdir(parents=True)
+        (board_dir_6 / "board.yml").write_text("""
+board:
+  name: test_board_6_top_and_dir
+  socs:
+    - name: nrf52840
+revision:
+  revisions:
+    - name: top_1.0
+""")
+        (board_dir_6 / "revisions" / "rev_b.conf").write_text("CONFIG_FOO=y\n")
+
         soc_to_clusters = {"nrf52840": ["cpu0"]}
         symbols = {}
         tracker = kconfig_utils.InputRecorder()
 
         kconfig_gen_symbols.discover_board_variants(
-            [str(board_dir_1), str(board_dir_2), str(board_dir_3), str(board_dir_4), str(board_dir_5)], soc_to_clusters, symbols, tracker=tracker
+            [
+                str(board_dir_1),
+                str(board_dir_2),
+                str(board_dir_3),
+                str(board_dir_4),
+                str(board_dir_5),
+                str(board_dir_6),
+            ],
+            soc_to_clusters,
+            symbols,
+            tracker=tracker,
         )
 
         self.assertIn("CONFIG_BOARD_TEST_BOARD_1_NRF52840", symbols)
@@ -193,6 +217,13 @@ board:
         self.assertIn("CONFIG_BOARD_TEST_BOARD_3_REV_NRF52840_CPU0_1_0_0", symbols)
         self.assertIn("CONFIG_BOARD_TEST_BOARD_4_REV_LIST_2_0_0", symbols)
         self.assertIn("CONFIG_BOARD_TEST_BOARD_5_PLURAL_3_0_0", symbols)
+        self.assertIn("CONFIG_BOARD_REVISION_1_0_0", symbols)
+        self.assertIn("CONFIG_BOARD_REVISION_2_0_0", symbols)
+        self.assertIn("CONFIG_BOARD_REVISION_3_0_0", symbols)
+        self.assertIn("CONFIG_BOARD_TEST_BOARD_6_TOP_AND_DIR_NRF52840_TOP_1_0", symbols)
+        self.assertIn("CONFIG_BOARD_TEST_BOARD_6_TOP_AND_DIR_NRF52840_CPU0_TOP_1_0", symbols)
+        self.assertIn("CONFIG_BOARD_TEST_BOARD_6_TOP_AND_DIR_NRF52840_REV_B", symbols)
+        self.assertIn("CONFIG_BOARD_TEST_BOARD_6_TOP_AND_DIR_NRF52840_CPU0_REV_B", symbols)
 
     @patch("kconfig_utils.generate_kconfig_dts")
     def test_main_execution(self, mock_gen_dts):

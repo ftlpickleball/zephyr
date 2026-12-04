@@ -223,8 +223,24 @@ SB_CONFIG_MCUBOOT_MODE_RAM_LOAD=y
         output = self.run_parser(apps)
         translated = output["translated_confs"]["//apps/my_app"]
         self.assertIn("CONFIG_MCUBOOT_BOOTLOADER_MODE_RAM_LOAD=y", translated["main"])
+        self.assertIn("CONFIG_XIP=n", translated["main"])
+        self.assertIn("CONFIG_FLASH_SIZE=0", translated["main"])
         self.assertIn("CONFIG_BOOT_RAM_LOAD=y", translated["mcuboot"])
         self.assertIn("# CONFIG_BOOT_RAM_LOAD_REVERT is not set", translated["mcuboot"])
+
+        with open(conf_file, "w", encoding="utf-8") as f:
+            f.write("""
+SB_CONFIG_BOOTLOADER_MCUBOOT=y
+SB_CONFIG_MCUBOOT_MODE_RAM_LOAD_WITH_REVERT=y
+SB_CONFIG_MCUBOOT_RAM_LOAD_ALLOW_XIP=y
+""")
+        translated_allow_xip = self.run_parser(apps)["translated_confs"]["//apps/my_app"]
+        self.assertIn(
+            "CONFIG_MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT=y",
+            translated_allow_xip["main"],
+        )
+        self.assertNotIn("CONFIG_XIP=n", translated_allow_xip["main"])
+        self.assertNotIn("CONFIG_FLASH_SIZE=0", translated_allow_xip["main"])
 
     def test_parse_overlays_and_board_helpers(self):
         app_path = os.path.join(self.test_dir, "my_app")

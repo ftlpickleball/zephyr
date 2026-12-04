@@ -1281,7 +1281,7 @@ class TestKconfigGenValues(unittest.TestCase):
             "BOOTLOADER_MCUBOOT": "y",
             "MCUBOOT_MODE_RAM_LOAD": "y",
             "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT": "n",
-            "MCUBOOT_RAMLOAD_ALLOW_XIP": "y",
+            "MCUBOOT_RAM_LOAD_ALLOW_XIP": "y",
         })
         lines = kconfig_gen_values.translate_sysbuild_kconfig_to_domain(sb_kconf, "MAIN")
         self.assertIn("CONFIG_BOOTLOADER_MCUBOOT=y", lines)
@@ -1289,11 +1289,11 @@ class TestKconfigGenValues(unittest.TestCase):
         self.assertNotIn("CONFIG_MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT=y", lines)
         self.assertNotIn("# CONFIG_XIP is not set", lines)
 
-        # When MCUBOOT_RAMLOAD_ALLOW_XIP is n, XIP is disabled
+        # When MCUBOOT_RAM_LOAD_ALLOW_XIP is n, XIP is disabled
         sb_kconf_no_xip = self._make_sb_kconf({
             "BOOTLOADER_MCUBOOT": "y",
             "MCUBOOT_MODE_RAM_LOAD": "y",
-            "MCUBOOT_RAMLOAD_ALLOW_XIP": "n",
+            "MCUBOOT_RAM_LOAD_ALLOW_XIP": "n",
         })
         lines_no_xip = kconfig_gen_values.translate_sysbuild_kconfig_to_domain(sb_kconf_no_xip, "MAIN")
         self.assertIn("# CONFIG_XIP is not set", lines_no_xip)
@@ -1595,6 +1595,181 @@ class TestKconfigGenValues(unittest.TestCase):
                 tracker=kconfig_utils.InputRecorder(),
             )
             self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+
+    def test_generate_sysbuild_forced_config_companion_excludes_main_mcuboot(self):
+        sysbuild_dir = self.zephyr_base / "share" / "sysbuild"
+        sysbuild_dir.mkdir(parents=True, exist_ok=True)
+        (sysbuild_dir / "Kconfig").write_text("# dummy sysbuild Kconfig\n")
+
+        board_dir = self.zephyr_base / "boards" / "arm" / "nrf52840dk"
+        parent_app_dir = os.path.join(self.test_dir, "main_cm85_app")
+        companion_app_dir = os.path.join(self.test_dir, "companion_cm52_app")
+        os.makedirs(parent_app_dir)
+        os.makedirs(companion_app_dir)
+        Path(os.path.join(parent_app_dir, "sysbuild.yml")).write_text(
+            'helpers:\n  mcuboot:\n    target: "@mcuboot//:mcuboot"\n'
+            '  cm52:\n    target: "//companion_cm52_app"\n'
+        )
+        output_dir = os.path.join(self.test_dir, "out_companion")
+        os.makedirs(output_dir)
+
+        sb_kconf = self._make_sb_kconf({
+            "BOOTLOADER_MCUBOOT": "y",
+            "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT": "y",
+            "COMPILER_WARNINGS_AS_ERRORS": "y",
+        })
+        sb_kconf.srctree = str(self.zephyr_base)
+        sb_kconf.kconfig_filenames = [str(sysbuild_dir / "Kconfig")]
+        self.kconfig_mock.Kconfig.return_value = sb_kconf
+
+        args = MagicMock()
+        args.app_dir = companion_app_dir
+        args.sysbuild_app_dir = parent_app_dir
+        args.app_name = "companion_cm52_app"
+        args.forced_conf_fragments = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(
+            os.environ,
+            {"BOARD": "nrf52840dk", "BOARD_QUALIFIERS": "", "BOARD_REVISION": ""},
+        ):
+            forced_path = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                args,
+                output_dir,
+                str(board_dir),
+                tracker=tracker,
+            )
+
+        self.assertIsNotNone(forced_path)
+        content = Path(forced_path).read_text()
+        self.assertIn("CONFIG_COMPILER_WARNINGS_AS_ERRORS=y", content)
+        self.assertNotIn("CONFIG_BOOTLOADER_MCUBOOT", content)
+        self.assertNotIn("CONFIG_MCUBOOT_BOOTLOADER_MODE", content)
+
+    def test_external_mcuboot_discovers_board_and_sysbuild_overrides_in_order(self):
+        board_dir = os.path.join(self.test_dir, "custom_dk")
+        mcuboot_dir = os.path.join(
+            self.test_dir, "external", "mcuboot+", "boot", "zephyr"
+        )
+        parent_app_dir = os.path.join(self.test_dir, "parent_app")
+        os.makedirs(board_dir)
+        os.makedirs(mcuboot_dir)
+        os.makedirs(os.path.join(parent_app_dir, "sysbuild"))
+
+        board_defconfig = os.path.join(board_dir, "custom_dk_defconfig")
+        mcuboot_prj = os.path.join(mcuboot_dir, "prj.conf")
+        board_mcuboot_conf = os.path.join(board_dir, "mcuboot.conf")
+        sb_mcuboot_conf = os.path.join(parent_app_dir, "sysbuild", "mcuboot.conf")
+        board_mcuboot_ov = os.path.join(board_dir, "mcuboot.overlay")
+        sb_mcuboot_ov = os.path.join(parent_app_dir, "sysbuild", "mcuboot.overlay")
+
+        for p in (
+            board_defconfig,
+            mcuboot_prj,
+            board_mcuboot_conf,
+            sb_mcuboot_conf,
+            board_mcuboot_ov,
+            sb_mcuboot_ov,
+        ):
+            Path(p).write_text("")
+
+        args = MagicMock()
+        args.zephyr_base = str(self.zephyr_base)
+        args.app_dir = mcuboot_dir
+        args.sysbuild_app_dir = parent_app_dir
+        args.app_name = "zephyr_project"
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(
+            os.environ,
+            {
+                "BOARD": "custom_dk",
+                "BOARD_QUALIFIERS": "soc_a/cm85",
+                "BOARD_REVISION": "revC",
+            },
+        ):
+            confs = kconfig_gen_values.get_conf_files(
+                args, board_dir, tracker=tracker
+            )
+            overlays = kconfig_gen_values.discover_overlays(
+                mcuboot_dir,
+                "custom_dk",
+                "soc_a/cm85",
+                "revC",
+                board_dir,
+                "zephyr_project",
+                tracker=tracker,
+                sysbuild_app_dir=parent_app_dir,
+                zephyr_base=str(self.zephyr_base),
+            )
+
+        self.assertEqual(
+            confs,
+            [board_defconfig, mcuboot_prj, board_mcuboot_conf, sb_mcuboot_conf],
+        )
+        self.assertEqual(overlays, [board_mcuboot_ov, sb_mcuboot_ov])
+
+    def test_board_revision_kconfig_and_dts_cpp_define_from_default_yaml(self):
+        board_dir = os.path.join(self.test_dir, "custom_dk_rev")
+        app_dir = os.path.join(self.test_dir, "app_rev")
+        out_dir = os.path.join(self.test_dir, "out_rev")
+        os.makedirs(board_dir)
+        os.makedirs(app_dir)
+        Path(board_dir, "board.yml").write_text(
+            "boards:\n"
+            "  - name: custom_dk\n"
+            "    revision:\n"
+            "      format: custom\n"
+            "      default: revC\n"
+            "      revisions:\n"
+            "        - name: revA\n"
+            "        - name: revC\n"
+        )
+        Path(board_dir, "custom_dk.dts").write_text(
+            '/dts-v1/;\n/ {\n#ifdef BOARD_REVISION_REVC\n    rev_c_node {};\n#endif\n};\n'
+        )
+        (self.zephyr_base / "soc" / "nordic" / "nrf52" / "soc.yml").touch()
+
+        args = MagicMock()
+        args.board = "custom_dk/soc_a/cm85"
+        args.app_dir = app_dir
+        args.sysbuild_app_dir = None
+        args.app_name = "app_rev"
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.oot_dts_roots = []
+        args.dtc_overlays = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args, str(self.zephyr_base), out_dir, board_dir, tracker=tracker
+            )
+            self.assertEqual(os.environ.get("BOARD_REVISION"), "revC")
+            kconfig_gen_values.generate_kconfig_aggregations(
+                str(self.zephyr_base), args, out_dir, board_dir, tracker=tracker
+            )
+            boards_kconf = Path(out_dir, "boards", "Kconfig").read_text()
+            self.assertIn("config BOARD_REVISION_REVC\n\tdef_bool y\n", boards_kconf)
+
+            with patch.dict(sys.modules):
+                for name in [
+                    n for n in sys.modules if n == "pcpp" or n.startswith("pcpp.")
+                ]:
+                    del sys.modules[name]
+                try:
+                    import pcpp.pcmd  # noqa: F401
+                except ImportError:
+                    self.skipTest("pcpp is not available")
+                merged_dts, _ = kconfig_gen_values.preprocess_dts(
+                    args,
+                    str(self.zephyr_base),
+                    out_dir,
+                    board_dir,
+                    tracker=tracker,
+                )
+            self.assertIn("rev_c_node", Path(merged_dts).read_text())
 
 
 if __name__ == '__main__':

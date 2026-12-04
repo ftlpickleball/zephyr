@@ -213,7 +213,15 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
 
     board_dirs = [board_dir]
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig.defconfig"), board_dirs, "Board defconfigs", tracker=tracker)
-    kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig"), board_dirs, "Board Kconfigs", tracker=tracker)
+    boards_kconfig_path = os.path.join(output_dir, "boards", "Kconfig")
+    kconfig_utils.generate_aggregation_file(boards_kconfig_path, board_dirs, "Board Kconfigs", tracker=tracker)
+    board_revision = os.environ.get("BOARD_REVISION", "")
+    if board_revision:
+        rev_var = re.sub(
+            r"[^a-zA-Z0-9_]", "_", f"BOARD_REVISION_{board_revision}"
+        ).upper()
+        with open(boards_kconfig_path, "a", encoding="utf-8") as f:
+            f.write(f"\nconfig {rev_var}\n\tdef_bool y\n")
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig.sysbuild"), board_dirs, "Board sysbuild Kconfigs", tracker=tracker)
 
     board_name = os.environ["BOARD"]
@@ -225,8 +233,52 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
     kconfig_sysbuild_modules = os.path.join(output_dir, "Kconfig.sysbuild.modules")
     kconfig_utils.generate_kconfig_sysbuild_modules(zephyr_base, args.modules, kconfig_sysbuild_modules, tracker=tracker)
 
-def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", board_dir="", app_name="", *, tracker):
+
+def _is_mcuboot_app_dir(abs_app_dir):
+    norm = abs_app_dir.replace("\\", "/").rstrip("/")
+    if os.path.basename(norm) == "mcuboot":
+        return True
+    if norm.endswith("/boot/zephyr"):
+        repo_dir = os.path.basename(
+            os.path.dirname(os.path.dirname(norm))
+        ).lower()
+        if "mcuboot" in repo_dir:
+            return True
+    return False
+
+
+def _resolve_effective_app_name(app_dir, app_name="", zephyr_base=""):
+    clean_name = app_name if isinstance(app_name, str) else ""
+    if not isinstance(app_dir, (str, os.PathLike)) or not app_dir:
+        return clean_name
+    abs_app_dir = os.path.abspath(str(app_dir)).replace("\\", "/")
+    is_in_tree_test_or_sample = False
+    if isinstance(zephyr_base, (str, os.PathLike)) and zephyr_base:
+        abs_zb = os.path.abspath(str(zephyr_base)).replace("\\", "/").rstrip("/")
+        is_in_tree_test_or_sample = abs_app_dir.startswith(
+            (abs_zb + "/tests/", abs_zb + "/samples/")
+        )
+    if not is_in_tree_test_or_sample and (
+        clean_name == "mcuboot" or _is_mcuboot_app_dir(abs_app_dir)
+    ):
+        return "mcuboot"
+    return clean_name
+
+
+def discover_overlays(
+    app_dir,
+    board_name,
+    board_qualifiers,
+    board_revision="",
+    board_dir="",
+    app_name="",
+    *,
+    tracker,
+    sysbuild_app_dir=None,
+    zephyr_base="",
+):
     overlays = []
+    eff_app_name = _resolve_effective_app_name(app_dir, app_name, zephyr_base)
 
     # 1. Board-level revision overlays in board_dir
     board_rev_overlays = discovery_utils.get_board_revision_overlays(
@@ -241,8 +293,8 @@ def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", 
 
     # 2. Board-level app-named overlay in board_dir (e.g., <board_dir>/mcuboot.overlay)
     board_app_overlay_found = False
-    if board_dir and app_name:
-        board_app_overlay = os.path.join(board_dir, f"{app_name}.overlay")
+    if board_dir and eff_app_name:
+        board_app_overlay = os.path.join(board_dir, f"{eff_app_name}.overlay")
         tracker.add(board_app_overlay)
         if os.path.exists(board_app_overlay):
             board_app_overlay_found = True
@@ -262,8 +314,39 @@ def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", 
             if cand_path not in overlays:
                 overlays.append(cand_path)
 
-    # 4. Default app overlay (fallback only when no board-specific overlay exists)
-    if not board_app_overlay_found and not app_board_overlays_found:
+    # 4. Companion / bootloader overlays in parent <sysbuild_app_dir>/sysbuild/
+    sysbuild_overlays_found = False
+    if (
+        isinstance(sysbuild_app_dir, (str, os.PathLike))
+        and sysbuild_app_dir
+        and os.path.abspath(str(sysbuild_app_dir)) != os.path.abspath(str(app_dir))
+        and eff_app_name
+    ):
+        sb_dir = os.path.join(str(sysbuild_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, eff_app_name)
+        sb_overlay_cands = [os.path.join(sb_img_dir, "app.overlay")]
+        for cand_file in discovery_utils.get_app_board_override_candidates(
+            board_name, board_qualifiers, board_revision, "overlay"
+        ):
+            sb_overlay_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        sb_overlay_cands.append(os.path.join(sb_dir, f"{eff_app_name}.overlay"))
+        if board_revision:
+            sb_overlay_cands.append(
+                os.path.join(sb_dir, f"{eff_app_name}_{board_revision}.overlay")
+            )
+        for cand_path in sb_overlay_cands:
+            tracker.add(cand_path)
+            if os.path.exists(cand_path):
+                sysbuild_overlays_found = True
+                if cand_path not in overlays:
+                    overlays.append(cand_path)
+
+    # 5. Default app overlay (fallback only when no board-specific or sysbuild overlay exists)
+    if (
+        not board_app_overlay_found
+        and not app_board_overlays_found
+        and not sysbuild_overlays_found
+    ):
         app_overlay = os.path.join(app_dir, "app.overlay")
         tracker.add(app_overlay)
         if os.path.exists(app_overlay) and app_overlay not in overlays:
@@ -323,7 +406,17 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
     if not dts_file:
         raise RuntimeError(f"Could not find DTS file for board {args.board} in {board_dir}. Tried: {candidates}")
 
-    overlays = discover_overlays(args.app_dir, board_name, board_qualifiers, board_revision, board_dir, getattr(args, "app_name", ""), tracker=tracker)
+    overlays = discover_overlays(
+        args.app_dir,
+        board_name,
+        board_qualifiers,
+        board_revision,
+        board_dir,
+        getattr(args, "app_name", ""),
+        tracker=tracker,
+        sysbuild_app_dir=getattr(args, "sysbuild_app_dir", None),
+        zephyr_base=zephyr_base,
+    )
     for extra_overlay in getattr(args, "dtc_overlays", []):
         tracker.add(extra_overlay)
         if os.path.exists(extra_overlay) and extra_overlay not in overlays:
@@ -356,10 +449,15 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
     pcpp_cmd_args = [
         "pcpp",
         "-D__DTS__=1",
+    ]
+    if board_revision:
+        rev_macro = re.sub(r"[^a-zA-Z0-9_]", "_", board_revision).upper()
+        pcpp_cmd_args.append(f"-DBOARD_REVISION_{rev_macro}=1")
+    pcpp_cmd_args.extend([
         os.path.abspath(dts_input_path),
         "-o",
         merged_dts_path,
-    ]
+    ])
     for dts_root in dts_roots:
         directories = [
             "include",
@@ -805,9 +903,15 @@ def get_conf_files(args, board_dir, *, tracker):
     if os.path.exists(prj_conf):
         conf_files.append(prj_conf)
 
-    # 4b. Board-level app-named conf in board_dir (e.g., <board_dir>/mcuboot.conf)
-    if board_dir and getattr(args, "app_name", ""):
-        board_app_conf = os.path.join(board_dir, f"{args.app_name}.conf")
+    # 4b. Board-level app-named conf in board_dir (e.g., <board_dir>/mcuboot.conf),
+    # merged after prj.conf so board defaults override upstream prj.conf.
+    eff_app_name = _resolve_effective_app_name(
+        args.app_dir,
+        getattr(args, "app_name", ""),
+        getattr(args, "zephyr_base", ""),
+    )
+    if board_dir and eff_app_name:
+        board_app_conf = os.path.join(board_dir, f"{eff_app_name}.conf")
         tracker.add(board_app_conf)
         if os.path.exists(board_app_conf) and board_app_conf not in conf_files:
             conf_files.append(board_app_conf)
@@ -821,6 +925,32 @@ def get_conf_files(args, board_dir, *, tracker):
         tracker.add(conf_path)
         if os.path.exists(conf_path) and conf_path not in conf_files:
             conf_files.append(conf_path)
+
+    # 6. Companion / bootloader conf fragments in parent <sysbuild_app_dir>/sysbuild/,
+    # merged after <board_dir>/<app>.conf so app sysbuild fragments can override board defaults.
+    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
+    if (
+        isinstance(raw_sb_app_dir, (str, os.PathLike))
+        and raw_sb_app_dir
+        and os.path.abspath(str(raw_sb_app_dir)) != os.path.abspath(str(args.app_dir))
+        and eff_app_name
+    ):
+        sb_dir = os.path.join(str(raw_sb_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, eff_app_name)
+        sb_conf_cands = [os.path.join(sb_img_dir, "prj.conf")]
+        for cand_file in discovery_utils.get_app_board_override_candidates(
+            board_name, board_qualifiers, board_revision, "conf"
+        ):
+            sb_conf_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        sb_conf_cands.append(os.path.join(sb_dir, f"{eff_app_name}.conf"))
+        if board_revision:
+            sb_conf_cands.append(
+                os.path.join(sb_dir, f"{eff_app_name}_{board_revision}.conf")
+            )
+        for cand_path in sb_conf_cands:
+            tracker.add(cand_path)
+            if os.path.exists(cand_path) and cand_path not in conf_files:
+                conf_files.append(cand_path)
 
     return conf_files
 
@@ -892,12 +1022,12 @@ def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_DIRECT_XIP_WITH_REVERT", True)
             elif sb_bool("MCUBOOT_MODE_RAM_LOAD"):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_RAM_LOAD", True)
-                if "MCUBOOT_RAMLOAD_ALLOW_XIP" in sb_kconf.syms and not sb_bool("MCUBOOT_RAMLOAD_ALLOW_XIP"):
+                if not sb_bool("MCUBOOT_RAM_LOAD_ALLOW_XIP"):
                     set_bool("XIP", False)
                     set_int("FLASH_SIZE", 0)
             elif sb_bool("MCUBOOT_MODE_RAM_LOAD_WITH_REVERT"):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT", True)
-                if "MCUBOOT_RAMLOAD_ALLOW_XIP" in sb_kconf.syms and not sb_bool("MCUBOOT_RAMLOAD_ALLOW_XIP"):
+                if not sb_bool("MCUBOOT_RAM_LOAD_ALLOW_XIP"):
                     set_bool("XIP", False)
                     set_int("FLASH_SIZE", 0)
             elif sb_bool("MCUBOOT_MODE_SINGLE_APP_RAM_LOAD"):
@@ -1002,18 +1132,23 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
     is_in_tree_test_or_sample = abs_app_dir.startswith(
         (abs_zephyr_base + "/tests/", abs_zephyr_base + "/samples/")
     )
+    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
+    has_parent_sb_app = (
+        isinstance(raw_sb_app_dir, str)
+        and bool(raw_sb_app_dir)
+        and os.path.abspath(raw_sb_app_dir) != os.path.abspath(args.app_dir)
+    )
     if not is_in_tree_test_or_sample and (
-        app_name == "mcuboot"
-        or os.path.basename(abs_app_dir) == "mcuboot"
-        or abs_app_dir.endswith("/mcuboot/boot/zephyr")
+        app_name == "mcuboot" or _is_mcuboot_app_dir(abs_app_dir)
     ):
         image_type = "BOOTLOADER"
     elif not is_in_tree_test_or_sample and app_name == "firmware_loader":
         image_type = "FIRMWARE_LOADER"
+    elif has_parent_sb_app:
+        image_type = "COMPANION"
     else:
         image_type = "MAIN"
 
-    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
     sb_app_dir = (
         raw_sb_app_dir
         if isinstance(raw_sb_app_dir, str) and raw_sb_app_dir
@@ -1550,7 +1685,12 @@ def main():
             )
 
         conf_files = get_conf_files(args, board_dir, tracker=tracker)
-        conf_files.extend(args.conf_fragments)
+        seen_real_confs = {os.path.realpath(c) for c in conf_files}
+        for frag in args.conf_fragments:
+            real_frag = os.path.realpath(frag)
+            if real_frag not in seen_real_confs:
+                conf_files.append(frag)
+                seen_real_confs.add(real_frag)
 
         os.makedirs(os.path.join(output_dir, "zephyr"), exist_ok=True)
 

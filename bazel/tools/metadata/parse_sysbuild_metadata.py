@@ -100,7 +100,6 @@ _MCUBOOT_MODE_BOOTLOADER_MAP = {
 _RAM_LOAD_MODES = frozenset({
     "MCUBOOT_MODE_RAM_LOAD",
     "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
-    "MCUBOOT_MODE_SINGLE_APP_RAM_LOAD",
 })
 
 _BOOT_SIGNATURE_OPTIONS = frozenset({
@@ -147,7 +146,7 @@ def process_sysbuild_conf(file_path):
     # BOOTLOADER_image_default.cmake so main and mcuboot images receive only
     # their own valid Kconfig symbols.
     swap_using_offset = sb_dict.get("MCUBOOT_SWAP_USING_OFFSET") == "y"
-    ramload_allow_xip = sb_dict.get("MCUBOOT_RAMLOAD_ALLOW_XIP") == "y"
+    ram_load_allow_xip = sb_dict.get("MCUBOOT_RAM_LOAD_ALLOW_XIP") == "y"
     fw_updater_boot_mode = (
         sb_dict.get("MCUBOOT_MODE_FIRMWARE_UPDATER_BOOT_MODE_ENTRANCE") == "y"
         or sb_dict.get("MCUBOOT_FIRMWARE_UPDATER_BOOT_MODE_ENTRANCE") == "y"
@@ -197,7 +196,7 @@ def process_sysbuild_conf(file_path):
             if (
                 value == "y"
                 and option in _RAM_LOAD_MODES
-                and not ramload_allow_xip
+                and not ram_load_allow_xip
             ):
                 fragments["main"].append("CONFIG_XIP=n")
                 fragments["main"].append("CONFIG_FLASH_SIZE=0")

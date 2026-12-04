@@ -138,6 +138,37 @@ def discover_board_variants(board_dirs, soc_to_clusters, symbols, tracker):
                         if not b_name:
                             continue
 
+                        board_revisions = list(dict.fromkeys(
+                            discovery_utils.extract_board_revisions(content)
+                            + discovery_utils.extract_board_revisions(board)
+                        ))
+                        rev_dir = os.path.join(bdir, "revisions")
+                        if os.path.isdir(rev_dir):
+                            tracker.add_dir(rev_dir)
+                            for entry in sorted(os.listdir(rev_dir)):
+                                for sfx in ("_defconfig", ".conf", ".overlay"):
+                                    if entry.endswith(sfx) and entry[: -len(sfx)] not in board_revisions:
+                                        board_revisions.append(entry[: -len(sfx)])
+                        else:
+                            tracker.add(rev_dir)
+                        if board_revisions and "CONFIG_BOARD_REVISION" not in symbols:
+                            symbols["CONFIG_BOARD_REVISION"] = "string"
+                        for rn_raw in board_revisions:
+                            rn_upper = kconfig_utils.sanitize_name_for_target(
+                                str(rn_raw).upper()
+                            )
+                            rev_flag_name = f"CONFIG_BOARD_REVISION_{rn_upper}"
+                            if rev_flag_name not in symbols:
+                                symbols[rev_flag_name] = "bool"
+                            board_rev_only = (
+                                "CONFIG_BOARD_"
+                                + kconfig_utils.sanitize_name_for_target(b_name)
+                                + "_"
+                                + rn_upper
+                            )
+                            if board_rev_only not in symbols:
+                                symbols[board_rev_only] = "bool"
+
                         socs = board.get("socs", [])
                         if not isinstance(socs, list):
                             continue
@@ -177,8 +208,10 @@ def discover_board_variants(board_dirs, soc_to_clusters, symbols, tracker):
                             if "CONFIG_BOARD_REVISION" not in symbols:
                                 symbols["CONFIG_BOARD_REVISION"] = "string"
 
-                            for rn_raw in discovery_utils.extract_board_revisions(board):
-                                rn_upper = kconfig_utils.sanitize_name_for_target(rn_raw.upper())
+                            for rn_raw in board_revisions:
+                                rn_upper = kconfig_utils.sanitize_name_for_target(
+                                    str(rn_raw).upper()
+                                )
                                 board_rev_name = (
                                     "CONFIG_BOARD_"
                                     + kconfig_utils.sanitize_name_for_target(b_name)
