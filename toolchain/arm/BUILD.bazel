@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2026 The Pigweed Authors
 # SPDX-License-Identifier: Apache-2.0
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_cc//cc/toolchains:args.bzl", "cc_args")
 load("@rules_cc//cc/toolchains:feature.bzl", "cc_feature")
 load("@rules_cc//cc/toolchains:toolchain.bzl", "cc_toolchain")
@@ -9,6 +10,113 @@ load("//bazel:naming.bzl", "get_repo_root", "get_zephyr_bazel_root")
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
+
+selects.config_setting_group(
+    name = "armv8_1_m_mvei_only",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=false",
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEI=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_dsp_only",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=false",
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEI=false",
+        "@zephyr_kconfig//:CONFIG_ARMV8_M_DSP=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "fpu_dp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_FPU=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "fpu_sp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_FPU=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "hard_abi_dp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_FP_HARDABI=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "hard_abi_sp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_FP_HARDABI=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_mvef_dp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_mvef_sp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=true",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_mvei_only_dp",
+    match_all = [
+        ":armv8_1_m_mvei_only",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_mvei_only_sp",
+    match_all = [
+        ":armv8_1_m_mvei_only",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_dsp_only_dp",
+    match_all = [
+        ":armv8_1_m_dsp_only",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_dsp_only_sp",
+    match_all = [
+        ":armv8_1_m_dsp_only",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=false",
+    ],
+)
+
+selects.config_setting_group(
+    name = "armv8_1_m_nodsp_dp",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=false",
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEI=false",
+        "@zephyr_kconfig//:CONFIG_ARMV8_M_DSP=false",
+        "@zephyr_kconfig//:CONFIG_CPU_HAS_FPU_DOUBLE_PRECISION=true",
+    ],
+)
 
 # Additional arm_gcc specific warning flags
 cc_args(
@@ -132,7 +240,11 @@ cc_args(
     ],
     args = [
         "-mcpu=cortex-m4",
-    ],
+    ] + select({
+        ":fpu_dp": ["-mfpu=fpv4-d16"],
+        ":fpu_sp": ["-mfpu=fpv4-sp-d16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -144,7 +256,11 @@ cc_args(
     ],
     args = [
         "-mcpu=cortex-m7",
-    ],
+    ] + select({
+        ":fpu_dp": ["-mfpu=fpv5-d16"],
+        ":fpu_sp": ["-mfpu=fpv5-sp-d16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -173,6 +289,10 @@ cc_args(
         "//conditions:default": [
             "-mcpu=cortex-m33+nodsp",
         ],
+    }) + select({
+        ":fpu_dp": ["-mfpu=fpv5-d16"],
+        ":fpu_sp": ["-mfpu=fpv5-sp-d16"],
+        "//conditions:default": [],
     }),
 )
 
@@ -183,9 +303,23 @@ cc_args(
         "@rules_cc//cc/toolchains/actions:compile_actions",
         "@rules_cc//cc/toolchains/actions:link_actions",
     ],
-    args = [
-        "-mcpu=cortex-m52",
-    ],
+    args = select({
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=true": [
+            "-mcpu=cortex-m52",
+        ],
+        ":armv8_1_m_mvei_only": [
+            "-mcpu=cortex-m52+nomve.fp",
+        ],
+        ":armv8_1_m_dsp_only": [
+            "-mcpu=cortex-m52+nomve",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m52+nodsp",
+        ],
+    }) + select({
+        "@zephyr_kconfig//:CONFIG_FPU=true": ["-mfpu=auto"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -195,10 +329,24 @@ cc_args(
         "@rules_cc//cc/toolchains/actions:compile_actions",
         "@rules_cc//cc/toolchains/actions:link_actions",
     ],
-    args = [
-        "-mcpu=cortex-m55",
-        "-mfloat-abi=soft",
-    ],
+    args = select({
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=true": [
+            "-mcpu=cortex-m55",
+        ],
+        ":armv8_1_m_mvei_only": [
+            "-mcpu=cortex-m55+nomve.fp",
+        ],
+        ":armv8_1_m_dsp_only": [
+            "-mcpu=cortex-m55+nomve",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m55+nodsp",
+        ],
+    }) + select({
+        ":fpu_dp": ["-mfpu=fpv5-d16"],
+        ":fpu_sp": ["-mfpu=fpv5-sp-d16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -208,10 +356,23 @@ cc_args(
         "@rules_cc//cc/toolchains/actions:compile_actions",
         "@rules_cc//cc/toolchains/actions:link_actions",
     ],
-    args = [
-        "-mcpu=cortex-m85",
-        "-mfloat-abi=soft",
-    ],
+    args = select({
+        "@zephyr_kconfig//:CONFIG_ARMV8_1_M_MVEF=true": [
+            "-mcpu=cortex-m85",
+        ],
+        ":armv8_1_m_mvei_only": [
+            "-mcpu=cortex-m85+nomve.fp",
+        ],
+        ":armv8_1_m_dsp_only": [
+            "-mcpu=cortex-m85+nomve",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m85+nodsp",
+        ],
+    }) + select({
+        "@zephyr_kconfig//:CONFIG_FPU=true": ["-mfpu=auto"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -276,7 +437,11 @@ cc_args(
     args = [
         "--target=armv7m-none-eabi",
         "-mcpu=cortex-m4",
-    ],
+    ] + select({
+        ":fpu_dp": ["-mfpu=fpv4-d16"],
+        ":fpu_sp": ["-mfpu=fpv4-sp-d16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -289,7 +454,11 @@ cc_args(
     args = [
         "--target=armv7em-none-eabi",
         "-mcpu=cortex-m7",
-    ],
+    ] + select({
+        ":fpu_dp": ["-mfpu=fpv5-d16"],
+        ":fpu_sp": ["-mfpu=fpv5-sp-d16"],
+        "//conditions:default": [],
+    }),
 )
 
 cc_args(
@@ -321,6 +490,10 @@ cc_args(
         "//conditions:default": [
             "-mcpu=cortex-m33+nodsp",
         ],
+    }) + select({
+        ":fpu_dp": ["-mfpu=fpv5-d16"],
+        ":fpu_sp": ["-mfpu=fpv5-sp-d16"],
+        "//conditions:default": [],
     }),
 )
 
@@ -333,8 +506,32 @@ cc_args(
     ],
     args = [
         "--target=armv8.1m.main-none-eabi",
-        "-mcpu=cortex-m52",
-    ],
+    ] + select({
+        ":armv8_1_m_mvef_dp": [
+            "-mcpu=cortex-m52",
+        ],
+        ":armv8_1_m_mvef_sp": [
+            "-mcpu=cortex-m52+nofp.dp",
+        ],
+        ":armv8_1_m_mvei_only_dp": [
+            "-mcpu=cortex-m52+nomve.fp",
+        ],
+        ":armv8_1_m_mvei_only_sp": [
+            "-mcpu=cortex-m52+nomve.fp+nofp.dp",
+        ],
+        ":armv8_1_m_dsp_only_dp": [
+            "-mcpu=cortex-m52+nomve",
+        ],
+        ":armv8_1_m_dsp_only_sp": [
+            "-mcpu=cortex-m52+nomve+nofp.dp",
+        ],
+        ":armv8_1_m_nodsp_dp": [
+            "-mcpu=cortex-m52+nodsp",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m52+nodsp+nofp.dp",
+        ],
+    }),
 )
 
 cc_args(
@@ -346,9 +543,32 @@ cc_args(
     ],
     args = [
         "--target=armv8.1m.main-none-eabi",
-        "-mcpu=cortex-m55",
-        "-mfloat-abi=soft",
-    ],
+    ] + select({
+        ":armv8_1_m_mvef_dp": [
+            "-mcpu=cortex-m55",
+        ],
+        ":armv8_1_m_mvef_sp": [
+            "-mcpu=cortex-m55+nofp.dp",
+        ],
+        ":armv8_1_m_mvei_only_dp": [
+            "-mcpu=cortex-m55+nomve.fp",
+        ],
+        ":armv8_1_m_mvei_only_sp": [
+            "-mcpu=cortex-m55+nomve.fp+nofp.dp",
+        ],
+        ":armv8_1_m_dsp_only_dp": [
+            "-mcpu=cortex-m55+nomve",
+        ],
+        ":armv8_1_m_dsp_only_sp": [
+            "-mcpu=cortex-m55+nomve+nofp.dp",
+        ],
+        ":armv8_1_m_nodsp_dp": [
+            "-mcpu=cortex-m55+nodsp",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m55+nodsp+nofp.dp",
+        ],
+    }),
 )
 
 cc_args(
@@ -360,9 +580,42 @@ cc_args(
     ],
     args = [
         "--target=armv8.1m.main-none-eabi",
-        "-mcpu=cortex-m85",
-        "-mfloat-abi=soft",
+    ] + select({
+        ":armv8_1_m_mvef_dp": [
+            "-mcpu=cortex-m85",
+        ],
+        ":armv8_1_m_mvef_sp": [
+            "-mcpu=cortex-m85+nofp.dp",
+        ],
+        ":armv8_1_m_mvei_only_dp": [
+            "-mcpu=cortex-m85+nomve.fp",
+        ],
+        ":armv8_1_m_mvei_only_sp": [
+            "-mcpu=cortex-m85+nomve.fp+nofp.dp",
+        ],
+        ":armv8_1_m_dsp_only_dp": [
+            "-mcpu=cortex-m85+nomve",
+        ],
+        ":armv8_1_m_dsp_only_sp": [
+            "-mcpu=cortex-m85+nomve+nofp.dp",
+        ],
+        ":armv8_1_m_nodsp_dp": [
+            "-mcpu=cortex-m85+nodsp",
+        ],
+        "//conditions:default": [
+            "-mcpu=cortex-m85+nodsp+nofp.dp",
+        ],
+    }),
+)
+
+cc_args(
+    name = "fpu_none",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+        "@rules_cc//cc/toolchains/actions:link_actions",
     ],
+    args = ["-mfpu=none"],
 )
 
 cc_args(
@@ -383,6 +636,70 @@ cc_args(
         "@rules_cc//cc/toolchains/actions:link_actions",
     ],
     args = ["-mfloat-abi=softfp"],
+)
+
+cc_args(
+    name = "float_abi_soft",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+        "@rules_cc//cc/toolchains/actions:link_actions",
+    ],
+    args = ["-mfloat-abi=soft"],
+)
+
+cc_args(
+    name = "branch_protection_standard",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=standard"],
+)
+
+cc_args(
+    name = "branch_protection_pac_ret",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=pac-ret"],
+)
+
+cc_args(
+    name = "branch_protection_pac_ret_leaf",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=pac-ret+leaf"],
+)
+
+cc_args(
+    name = "branch_protection_bti",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=bti"],
+)
+
+cc_args(
+    name = "branch_protection_pac_ret_bti",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=pac-ret+bti"],
+)
+
+cc_args(
+    name = "branch_protection_pac_ret_leaf_bti",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:assembly_actions",
+        "@rules_cc//cc/toolchains/actions:compile_actions",
+    ],
+    args = ["-mbranch-protection=pac-ret+leaf+bti"],
 )
 
 cc_args(
@@ -503,7 +820,7 @@ cc_toolchain(
     }) + select({
         "@zephyr_kconfig//:CONFIG_FP_HARDABI=true": [":float_abi_hard"],
         "@zephyr_kconfig//:CONFIG_FP_SOFTABI=true": [":float_abi_softfp"],
-        "//conditions:default": [],
+        "//conditions:default": [":float_abi_soft"],
     }) + select({
         "@zephyr_kconfig//:CONFIG_FP16_IEEE=true": [":fp16_format_ieee"],
         "@zephyr_kconfig//:CONFIG_FP16_ALT=true": [":fp16_format_alt"],
@@ -513,6 +830,14 @@ cc_toolchain(
         "//conditions:default": [],
     }) + select({
         "@zephyr_kconfig//:CONFIG_ARM_SECURE_FIRMWARE=true": [":secure_firmware"],
+        "//conditions:default": [],
+    }) + select({
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_STANDARD=true": [":branch_protection_standard"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET=true": [":branch_protection_pac_ret"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_LEAF=true": [":branch_protection_pac_ret_leaf"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_BTI=true": [":branch_protection_bti"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_BTI=true": [":branch_protection_pac_ret_bti"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_LEAF_BTI=true": [":branch_protection_pac_ret_leaf_bti"],
         "//conditions:default": [],
     }) + select({
         "@zephyr_kconfig//:CONFIG_ARCH_STACKWALK=true": [":unwind_tables"],
@@ -742,7 +1067,7 @@ cc_args(
 )
 
 cc_args(
-    name = "llvm_multilib_link_hard_fp",
+    name = "llvm_multilib_link_hard_fp_dp",
     actions = ["@rules_cc//cc/toolchains/actions:link_actions"],
     args = select({
         "//constraints/arm:cortex-m0": [
@@ -792,6 +1117,61 @@ cc_args(
         "//constraints/arm:cortex-m52": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fpdp_nomve"],
         "//constraints/arm:cortex-m55": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fpdp_nomve"],
         "//constraints/arm:cortex-m85": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fpdp_nomve"],
+        "//conditions:default": [],
+    }),
+)
+
+cc_args(
+    name = "llvm_multilib_link_hard_fp_sp",
+    actions = ["@rules_cc//cc/toolchains/actions:link_actions"],
+    args = select({
+        "//constraints/arm:cortex-m0": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/lib",
+        ],
+        "//constraints/arm:cortex-m0plus": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/lib",
+        ],
+        "//constraints/arm:cortex-m1": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/lib",
+        ],
+        "//constraints/arm:cortex-m3": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_soft_nofp/lib",
+        ],
+        "//constraints/arm:cortex-m4": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_hard_fpv4_sp_d16/lib",
+        ],
+        "//constraints/arm:cortex-m7": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_hard_fpv4_sp_d16/lib",
+        ],
+        "//constraints/arm:cortex-m23": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8m.base_soft_nofp/lib",
+        ],
+        "//constraints/arm:cortex-m33": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8m.main_hard_fp/lib",
+        ],
+        "//constraints/arm:cortex-m52": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/lib",
+        ],
+        "//constraints/arm:cortex-m55": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/lib",
+        ],
+        "//constraints/arm:cortex-m85": [
+            "-L" + _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/lib",
+        ],
+        "//conditions:default": [],
+    }),
+    data = select({
+        "//constraints/arm:cortex-m0": ["@zephyr_sdk_llvm//:lib_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m0plus": ["@zephyr_sdk_llvm//:lib_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m1": ["@zephyr_sdk_llvm//:lib_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m3": ["@zephyr_sdk_llvm//:lib_armv7m_soft_nofp"],
+        "//constraints/arm:cortex-m4": ["@zephyr_sdk_llvm//:lib_armv7m_hard_fpv4_sp_d16"],
+        "//constraints/arm:cortex-m7": ["@zephyr_sdk_llvm//:lib_armv7m_hard_fpv4_sp_d16"],
+        "//constraints/arm:cortex-m23": ["@zephyr_sdk_llvm//:lib_armv8m_base_soft_nofp"],
+        "//constraints/arm:cortex-m33": ["@zephyr_sdk_llvm//:lib_armv8m_main_hard_fp"],
+        "//constraints/arm:cortex-m52": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fp_nomve"],
+        "//constraints/arm:cortex-m55": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fp_nomve"],
+        "//constraints/arm:cortex-m85": ["@zephyr_sdk_llvm//:lib_armv8_1m_main_hard_fp_nomve"],
         "//conditions:default": [],
     }),
 )
@@ -881,7 +1261,7 @@ cc_args(
 )
 
 cc_args(
-    name = "llvm_cxx_multilib_includes_hard_fp",
+    name = "llvm_cxx_multilib_includes_hard_fp_dp",
     actions = [
         "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
     ],
@@ -959,6 +1339,85 @@ cc_args(
     }),
 )
 
+cc_args(
+    name = "llvm_cxx_multilib_includes_hard_fp_sp",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
+    ],
+    args = select({
+        "//constraints/arm:cortex-m0": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m0plus": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m1": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv6m_soft_nofp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m3": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_soft_nofp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m4": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_hard_fpv4_sp_d16/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m7": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv7m_hard_fpv4_sp_d16/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m23": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8m.base_soft_nofp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m33": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8m.main_hard_fp/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m52": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m55": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//constraints/arm:cortex-m85": [
+            "-isystem",
+            _ZEPHYR_SDK_LLVM_TOOLCHAIN_ROOT + "/llvm/lib/clang-runtimes/arm-none-eabi/armv8.1m.main_hard_fp_nomve/include/c++/v1",
+            "-D_LIBCPP_VERBOSE_ABORT_NOEXCEPT=",
+        ],
+        "//conditions:default": [],
+    }),
+    data = select({
+        "//constraints/arm:cortex-m0": ["@zephyr_sdk_llvm//:cxx_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m0plus": ["@zephyr_sdk_llvm//:cxx_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m1": ["@zephyr_sdk_llvm//:cxx_armv6m_soft_nofp"],
+        "//constraints/arm:cortex-m3": ["@zephyr_sdk_llvm//:cxx_armv7m_soft_nofp"],
+        "//constraints/arm:cortex-m4": ["@zephyr_sdk_llvm//:cxx_armv7m_hard_fpv4_sp_d16"],
+        "//constraints/arm:cortex-m7": ["@zephyr_sdk_llvm//:cxx_armv7m_hard_fpv4_sp_d16"],
+        "//constraints/arm:cortex-m23": ["@zephyr_sdk_llvm//:cxx_armv8m_base_soft_nofp"],
+        "//constraints/arm:cortex-m33": ["@zephyr_sdk_llvm//:cxx_armv8m_main_hard_fp"],
+        "//constraints/arm:cortex-m52": ["@zephyr_sdk_llvm//:cxx_armv8_1m_main_hard_fp_nomve"],
+        "//constraints/arm:cortex-m55": ["@zephyr_sdk_llvm//:cxx_armv8_1m_main_hard_fp_nomve"],
+        "//constraints/arm:cortex-m85": ["@zephyr_sdk_llvm//:cxx_armv8_1m_main_hard_fp_nomve"],
+        "//conditions:default": [],
+    }),
+)
+
 alias(
     name = "llvm_cxx_multilib_includes",
     actual = ":llvm_cxx_multilib_includes_soft_fp",
@@ -1022,7 +1481,7 @@ cc_args(
 cc_toolchain(
     name = "cortex-m_llvm",
     args = [
-        "//toolchain/args:oz",
+        "//toolchain/args:zephyr_clang_optimization_flags",
         "//toolchain/args:debugging",
         "//toolchain/args:reduced_size",
         "//toolchain/args:no_canonical_prefixes",
@@ -1043,10 +1502,15 @@ cc_toolchain(
         "//constraints/arm:cortex-m85": [":llvm_cortex-m85"],
         "//constraints/arm:none": [],
     }) + select({
-        "@zephyr_kconfig//:CONFIG_FP_HARDABI=true": [
+        ":hard_abi_dp": [
             ":float_abi_hard",
-            ":llvm_multilib_link_hard_fp",
-            ":llvm_cxx_multilib_includes_hard_fp",
+            ":llvm_multilib_link_hard_fp_dp",
+            ":llvm_cxx_multilib_includes_hard_fp_dp",
+        ],
+        ":hard_abi_sp": [
+            ":float_abi_hard",
+            ":llvm_multilib_link_hard_fp_sp",
+            ":llvm_cxx_multilib_includes_hard_fp_sp",
         ],
         "@zephyr_kconfig//:CONFIG_FP_SOFTABI=true": [
             ":float_abi_softfp",
@@ -1054,9 +1518,19 @@ cc_toolchain(
             ":llvm_cxx_multilib_includes_soft_fp",
         ],
         "//conditions:default": [
+            ":fpu_none",
+            ":float_abi_soft",
             ":llvm_multilib_link_soft_fp",
             ":llvm_cxx_multilib_includes_soft_fp",
         ],
+    }) + select({
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_STANDARD=true": [":branch_protection_standard"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET=true": [":branch_protection_pac_ret"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_LEAF=true": [":branch_protection_pac_ret_leaf"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_BTI=true": [":branch_protection_bti"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_BTI=true": [":branch_protection_pac_ret_bti"],
+        "@zephyr_kconfig//:CONFIG_ARM_PACBTI_PACRET_LEAF_BTI=true": [":branch_protection_pac_ret_leaf_bti"],
+        "//conditions:default": [],
     }) + select({
         "@zephyr_kconfig//:CONFIG_ARCH_STACKWALK=true": [":unwind_tables"],
         "//conditions:default": [],

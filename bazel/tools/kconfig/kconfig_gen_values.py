@@ -41,6 +41,75 @@ def parse_args():
     parser.add_argument("--dtc-overlays", nargs="+", default=[])
     return parser.parse_args()
 
+def _detect_pre_dt_board_compiler(board_dir, board_qualifiers, tracker=None):
+    """Inspects <board_dir>/pre_dt_board.cmake for TOOLCHAIN_VARIANT_COMPILER."""
+    if not board_dir:
+        return None
+    pre_dt_path = os.path.join(board_dir, "pre_dt_board.cmake")
+    if tracker is not None:
+        tracker.add(pre_dt_path)
+    if not os.path.isfile(pre_dt_path):
+        return None
+    try:
+        content = Path(pre_dt_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    cmake_quals = "/" + board_qualifiers.lstrip("/") if board_qualifiers else ""
+
+    def _eval_qual_cond(cond_str):
+        m_qual = re.search(
+            r'(\bNOT\s+)?BOARD_QUALIFIERS\s+MATCHES\s+"([^"]+)"',
+            cond_str,
+            re.IGNORECASE,
+        )
+        if not m_qual:
+            return True
+        matched = bool(re.search(m_qual.group(2), cmake_quals))
+        return (not matched) if m_qual.group(1) else matched
+
+    # Each frame is [branch_taken, currently_active]
+    qual_stack = []
+    detected = None
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m_if = re.match(r"^if\s*\((.*)\)\s*$", line, re.IGNORECASE)
+        if m_if:
+            parent_active = all(frame[1] for frame in qual_stack)
+            cond_val = parent_active and _eval_qual_cond(m_if.group(1))
+            qual_stack.append([cond_val, cond_val])
+            continue
+        m_elif = re.match(r"^elseif\s*\((.*)\)\s*$", line, re.IGNORECASE)
+        if m_elif:
+            if qual_stack:
+                parent_active = all(frame[1] for frame in qual_stack[:-1])
+                taken = qual_stack[-1][0]
+                active = parent_active and (not taken) and _eval_qual_cond(m_elif.group(1))
+                qual_stack[-1] = [taken or active, active]
+            continue
+        if re.match(r"^else\s*\(.*\)\s*$", line, re.IGNORECASE):
+            if qual_stack:
+                parent_active = all(frame[1] for frame in qual_stack[:-1])
+                taken = qual_stack[-1][0]
+                active = parent_active and (not taken)
+                qual_stack[-1] = [True, active]
+            continue
+        if re.match(r"^endif\s*\(.*\)\s*$", line, re.IGNORECASE):
+            if qual_stack:
+                qual_stack.pop()
+            continue
+        if all(frame[1] for frame in qual_stack):
+            m_set = re.search(
+                r'set\s*\(\s*TOOLCHAIN_VARIANT_COMPILER\s+"?([a-zA-Z0-9_-]+)"?',
+                line,
+            )
+            if m_set:
+                detected = m_set.group(1)
+    return detected
+
+
 def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None):
     kconfig_utils.sanitize_host_env()
     os.environ["srctree"] = zephyr_base
@@ -64,14 +133,31 @@ def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None)
     os.environ["ARCH"] = "*"
     os.environ["HWM_SCHEME"] = "v2"
     os.environ["KCONFIG_FUNCTIONS"] = "kconfigfunctions"
-    # Determine toolchain variant similar to Zephyr's FindHostTools.cmake
-    toolchain_variant = args.toolchain_variant
-    if toolchain_variant in (None, "", "gcc", "llvm"):
+
+    # Determine toolchain variant and compiler family matching Zephyr CMake
+    # (FindHostTools.cmake + cmake/toolchain/zephyr/generic.cmake).
+    raw_variant = getattr(args, "toolchain_variant", None)
+    if not raw_variant:
+        raw_variant = _detect_pre_dt_board_compiler(
+            board_dir, board_qualifiers, tracker=tracker
+        )
+
+    toolchain_variant = raw_variant
+    if toolchain_variant in (None, "", "gcc", "gnu", "llvm", "clang"):
         board_dir_lower = board_dir.lower()
         if "native" in args.board or "boards/native" in board_dir_lower or "posix" in board_dir_lower:
             toolchain_variant = "host"
         else:
             toolchain_variant = "zephyr"
+
+    if raw_variant in ("llvm", "clang"):
+        os.environ["TOOLCHAIN_VARIANT_COMPILER"] = "llvm"
+        os.environ["TOOLCHAIN_HAS_LIBCXX"] = "y"
+    elif raw_variant == "xt-clang":
+        os.environ["TOOLCHAIN_HAS_LIBCXX"] = "y"
+    elif toolchain_variant in ("zephyr", "host"):
+        os.environ["TOOLCHAIN_VARIANT_COMPILER"] = "gnu"
+        os.environ["TOOLCHAIN_HAS_GLIBCXX"] = "y"
 
     os.environ["ZEPHYR_TOOLCHAIN_VARIANT"] = toolchain_variant
     os.environ["TOOLCHAIN_KCONFIG_DIR"] = os.path.join(zephyr_base, "cmake", "toolchain", toolchain_variant)

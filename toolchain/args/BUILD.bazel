@@ -302,7 +302,15 @@ cc_args(
         "-Wno-error=pointer-sign",
         "-Wno-error=unused-function",
         "-Wno-error=unused-variable",
-    ],
+    ] + select({
+        "//toolchain:compiler_is_clang": [
+            "-Wno-gnu",
+            "-Wno-initializer-overrides",
+            "-Wno-section",
+            "-Wno-self-assign",
+        ],
+        "//conditions:default": [],
+    }),
 )
 
 cc_feature(

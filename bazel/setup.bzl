@@ -914,11 +914,14 @@ def _zephyr_setup_core_impl(mctx):
     index_content = "PACKAGE_TO_BOARDS = %r\n" % package_to_boards
     index_content += "REPO_NAME_TO_CANONICAL = %r\n" % repo_name_to_canonical
     index_content += "SYSBUILD_METADATA = %r\n" % sysbuild_metadata
-    safe_board_toolchains = {
-        board_id_to_safe[b]: board_toolchains[b.partition("@")[0]]
-        for b in board_index.keys()
-        if b.partition("@")[0] in board_toolchains
-    }
+    safe_board_toolchains = {}
+    for b in board_index.keys():
+        b_name, b_quals, _ = _parse_board_id(b)
+        base_b = b_name + ("/" + b_quals if b_quals else "")
+        if base_b in board_toolchains:
+            safe_board_toolchains[board_id_to_safe[b]] = board_toolchains[base_b]
+        elif b_name in board_toolchains:
+            safe_board_toolchains[board_id_to_safe[b]] = board_toolchains[b_name]
     index_content += "BOARD_TOOLCHAINS = %r\n" % safe_board_toolchains
 
     # The custom repos' fragment contents only matter to the configuration repositories, which
@@ -961,6 +964,13 @@ def _get_parent_platform(pkg, board_id):
     board_family, slash, variant = clean_board_id.partition("/")
     target_name = variant.replace("/", "_") if slash else clean_board_id
     return pkg + ":" + target_name
+
+def _lookup_board_toolchain(board_toolchains, board_id):
+    b_name, b_quals, _ = _parse_board_id(board_id)
+    base_b = b_name + ("/" + b_quals if b_quals else "")
+    if base_b in board_toolchains:
+        return board_toolchains[base_b]
+    return board_toolchains.get(b_name, "")
 
 def _zephyr_setup_apps_impl(mctx):
     """Implementation of zephyr_setup_apps module extension."""
@@ -1033,7 +1043,7 @@ def _zephyr_setup_apps_impl(mctx):
                 parent_platform = parent_platform,
                 extra_kconfig = main_fragment,
                 dtc_overlays = dtc_overlays,
-                toolchain_variant = board_toolchains.get(board_id.partition("@")[0], ""),
+                toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
             )
             all_repo_names.append(repo_name)
             repo_name_to_canonical[repo_name] = repo_prefix + repo_name
@@ -1058,7 +1068,7 @@ def _zephyr_setup_apps_impl(mctx):
             conf_fragments = repo["conf_fragments"],
             dtc_overlays = repo.get("dtc_overlays", []),
             extra_kconfig = repo.get("extra_kconfig", ""),
-            toolchain_variant = board_toolchains.get(board_id.partition("@")[0], ""),
+            toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
         )
         all_repo_names.append(repo["name"])
         repo_name_to_canonical[repo["name"]] = repo_prefix + repo["name"]

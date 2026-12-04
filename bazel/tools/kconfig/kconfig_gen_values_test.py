@@ -1456,6 +1456,146 @@ class TestKconfigGenValues(unittest.TestCase):
 
         self.assertIsNone(forced_path)
 
+    def test_setup_environment_toolchain_variant_compiler_llvm_and_gcc(self):
+        board_dir = str(self.zephyr_base / "boards" / "arm" / "nrf52840dk")
+        output_dir = os.path.join(self.test_dir, "out_tc")
+
+        args_llvm = MagicMock()
+        args_llvm.board = "nrf52840dk"
+        args_llvm.app_dir = self.test_dir
+        args_llvm.toolchain_variant = "llvm"
+        args_llvm.modules = []
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_llvm,
+                str(self.zephyr_base),
+                output_dir,
+                board_dir,
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "zephyr")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "llvm")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_LIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"))
+
+        args_gcc = MagicMock()
+        args_gcc.board = "nrf52840dk"
+        args_gcc.app_dir = self.test_dir
+        args_gcc.toolchain_variant = "gcc"
+        args_gcc.modules = []
+
+        with patch.dict(
+            os.environ,
+            {"TOOLCHAIN_VARIANT_COMPILER": "llvm", "TOOLCHAIN_HAS_LIBCXX": "y"},
+            clear=False,
+        ):
+            kconfig_gen_values.setup_environment(
+                args_gcc,
+                str(self.zephyr_base),
+                output_dir,
+                board_dir,
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "zephyr")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_LIBCXX"))
+
+        args_host = MagicMock()
+        args_host.board = "native_sim"
+        args_host.app_dir = self.test_dir
+        args_host.toolchain_variant = ""
+        args_host.modules = []
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_host,
+                str(self.zephyr_base),
+                output_dir,
+                str(self.zephyr_base / "boards" / "native" / "native_sim"),
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "host")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_LIBCXX"))
+
+    def test_detect_pre_dt_board_compiler_elseif_else_and_leading_slash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "pre_dt_board.cmake").write_text(
+                'if(BOARD_QUALIFIERS MATCHES "^/soc_a/cm85")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "llvm")\n'
+                'elseif(BOARD_QUALIFIERS MATCHES "/dsp")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "xt-clang")\n'
+                'elseif(NOT BOARD_QUALIFIERS MATCHES "/m0")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "clang")\n'
+                'else()\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "gnu")\n'
+                'endif()\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/cm85"),
+                "llvm",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/dsp5"),
+                "xt-clang",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/cm52"),
+                "clang",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/m0"),
+                "gnu",
+            )
+
+    def test_setup_environment_pre_dt_board_cmake_fallback(self):
+        board_dir = self.zephyr_base / "boards" / "arm" / "custom_dk"
+        board_dir.mkdir(parents=True, exist_ok=True)
+        (board_dir / "pre_dt_board.cmake").write_text(
+            'if(BOARD_QUALIFIERS MATCHES "cm85|cm52" AND NOT DEFINED ENV{ZEPHYR_TOOLCHAIN_VARIANT})\n'
+            '  set(TOOLCHAIN_VARIANT_COMPILER "llvm" CACHE STRING "compiler")\n'
+            "endif()\n"
+        )
+        output_dir = os.path.join(self.test_dir, "out_predt")
+
+        args_cm85 = MagicMock()
+        args_cm85.board = "custom_dk/soc_a/cm85"
+        args_cm85.app_dir = self.test_dir
+        args_cm85.toolchain_variant = ""
+        args_cm85.modules = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_cm85,
+                str(self.zephyr_base),
+                output_dir,
+                str(board_dir),
+                tracker=tracker,
+            )
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "llvm")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_LIBCXX"), "y")
+        self.assertIn(os.path.realpath(str(board_dir / "pre_dt_board.cmake")), tracker.files)
+
+        args_dsp = MagicMock()
+        args_dsp.board = "custom_dk/soc_a/dsp0"
+        args_dsp.app_dir = self.test_dir
+        args_dsp.toolchain_variant = ""
+        args_dsp.modules = []
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_dsp,
+                str(self.zephyr_base),
+                output_dir,
+                str(board_dir),
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+
 
 if __name__ == '__main__':
     unittest.main()
