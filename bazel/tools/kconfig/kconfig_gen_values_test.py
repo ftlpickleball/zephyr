@@ -1771,6 +1771,54 @@ class TestKconfigGenValues(unittest.TestCase):
                 )
             self.assertIn("rev_c_node", Path(merged_dts).read_text())
 
+    def test_get_k_heap_mem_pool_size_and_zvfs_open_size(self):
+        def make_sym(name, val):
+            s = MagicMock()
+            s.name = name
+            s.str_value = str(val)
+            s.nodes = [MagicMock()]
+            return s
+
+        kconf = MagicMock()
+        syms = {
+            "KERNEL_MEM_POOL": make_sym("KERNEL_MEM_POOL", "y"),
+            "HEAP_MEM_POOL_SIZE": make_sym("HEAP_MEM_POOL_SIZE", "256"),
+            "HEAP_MEM_POOL_ADD_SIZE_ACPI": make_sym(
+                "HEAP_MEM_POOL_ADD_SIZE_ACPI", "512"
+            ),
+            "HEAP_MEM_POOL_ADD_SIZE_NET": make_sym(
+                "HEAP_MEM_POOL_ADD_SIZE_NET", "1024"
+            ),
+            "ZVFS": make_sym("ZVFS", "y"),
+            "ZVFS_OPEN_MAX": make_sym("ZVFS_OPEN_MAX", "4"),
+            "ZVFS_OPEN_ADD_SIZE_POSIX": make_sym(
+                "ZVFS_OPEN_ADD_SIZE_POSIX", "8"
+            ),
+        }
+        kconf.syms = syms
+        kconf.unique_defined_syms = list(syms.values())
+
+        # Sums HEAP_MEM_POOL_ADD_SIZE_* (512 + 1024 = 1536) > HEAP_MEM_POOL_SIZE (256)
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 1536)
+        self.assertEqual(kconfig_gen_values._get_zvfs_open_size(kconf), 8)
+
+        # HEAP_MEM_POOL_IGNORE_MIN forces HEAP_MEM_POOL_SIZE even when smaller
+        syms["HEAP_MEM_POOL_IGNORE_MIN"] = make_sym(
+            "HEAP_MEM_POOL_IGNORE_MIN", "y"
+        )
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 256)
+
+        # Larger explicit HEAP_MEM_POOL_SIZE wins when IGNORE_MIN is off
+        syms["HEAP_MEM_POOL_IGNORE_MIN"] = make_sym(
+            "HEAP_MEM_POOL_IGNORE_MIN", "n"
+        )
+        syms["HEAP_MEM_POOL_SIZE"] = make_sym("HEAP_MEM_POOL_SIZE", "4096")
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 4096)
+
+        # KERNEL_MEM_POOL=n emits 0 so #if (K_HEAP_MEM_POOL_SIZE > 0) stays -Wundef clean
+        syms["KERNEL_MEM_POOL"] = make_sym("KERNEL_MEM_POOL", "n")
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

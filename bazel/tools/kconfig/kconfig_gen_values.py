@@ -1338,6 +1338,16 @@ def _get_zvfs_open_size(kconf):
     return max(open_max, add_size_sum)
 
 
+def _get_k_heap_mem_pool_size(kconf):
+    if not _is_enabled(kconf, "KERNEL_MEM_POOL"):
+        return 0
+    heap_size = _get_int(kconf, "HEAP_MEM_POOL_SIZE")
+    if _is_enabled(kconf, "HEAP_MEM_POOL_IGNORE_MIN"):
+        return heap_size
+    add_size_sum = _sum_kconfig_prefix(kconf, "HEAP_MEM_POOL_ADD_SIZE_")
+    return max(heap_size, add_size_sum)
+
+
 def generate_bazel_build(args, kconf, output_dir, kconfiglib):
     resolved_arch = "arm"
     for a in SUPPORTED_ARCHITECTURES:
@@ -1776,6 +1786,7 @@ def main():
             f.write(f'#define APP_NAME "{args.app_name}"\n')
 
         extra_autoconf_defines = [
+            ("K_HEAP_MEM_POOL_SIZE", _get_k_heap_mem_pool_size(kconf)),
             ("ZVFS_EVENTFD_SIZE", _get_zvfs_eventfd_size(kconf)),
             ("ZVFS_OPEN_SIZE", _get_zvfs_open_size(kconf)),
         ]
