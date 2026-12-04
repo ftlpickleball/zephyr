@@ -352,14 +352,25 @@ def _find_app_dirs(tracker, root, deps_files):
         if not stack:
             return found
         d, d_real = stack.pop()
+        entries = sorted(readdir(tracker, d), key = _basename)
+        has_prj_conf = False
+        for e in entries:
+            if e.basename == "prj.conf":
+                has_prj_conf = True
+                break
+        if has_prj_conf:
+            found.append(d)
         subdirs = []
-        for e in sorted(readdir(tracker, d), key = _basename):
+        for e in entries:
             name = e.basename
             if name == "out" or name == "__pycache__" or name.startswith("bazel-") or name.startswith("."):
                 continue
-            if name == "prj.conf":
-                found.append(d)
-            elif e.is_dir:
+            if has_prj_conf and name == "sysbuild":
+                # `<app>/sysbuild/<image>/prj.conf` holds sysbuild companion
+                # Kconfig fragments (probed by parse_sysbuild_metadata.py), not
+                # standalone top-level Zephyr applications.
+                continue
+            if e.is_dir:
                 e_real = d_real + "/" + name
                 if str(e.realpath) == e_real:
                     subdirs.append((e, e_real))
@@ -677,8 +688,11 @@ def _zephyr_setup_core_impl(mctx):
                 norm_app = normalize_app_label(app_pkg)
 
                 build_dir = find_nearest_build_file(mctx, app_path)
+                is_pkg_root = bool(build_dir and str(app_path.realpath) == str(build_dir.realpath))
+                if norm_app in discovered_apps and not is_pkg_root:
+                    continue
                 app_dir_label = app_pkg
-                if build_dir and str(app_path.realpath) != str(build_dir.realpath):
+                if build_dir and not is_pkg_root:
                     rel_from_build = str(app_path.realpath)[len(str(build_dir.realpath)):].strip("/")
                     app_dir_label = str(app_pkg).split(":")[0] + ":" + rel_from_build + "/prj.conf"
 
@@ -835,12 +849,29 @@ def _zephyr_setup_core_impl(mctx):
     seen_custom_repo_names = {}
     for repo in sysbuild_metadata.get("custom_repos", []):
         parent_app = repo["parent_app"]
+        parent_dir_lbl = discovered_apps_labels.get(parent_app, "")
+        parent_repo = parent_dir_lbl.split("//", 1)[0] if "//" in parent_dir_lbl else "@@"
+        raw_helper_label = repo["app_label"]
+        qual_helper_label = (
+            (parent_repo + raw_helper_label)
+            if raw_helper_label.startswith("//")
+            else raw_helper_label
+        )
+        helper_lbl = Label(qual_helper_label)
+        helper_norm = normalize_app_label(helper_lbl)
+        if helper_norm not in discovered_apps_labels:
+            helper_dir = get_dir_from_label(mctx, helper_lbl, tracker)
+            build_file = "BUILD" if helper_dir.get_child("BUILD").exists else "BUILD.bazel"
+            helper_build_label = str(helper_lbl.same_package_label(build_file))
+            discovered_apps_labels[helper_norm] = helper_build_label
+            if not helper_build_label.startswith(zephyr_packages_prefix):
+                oot_app_build_files[helper_build_label] = True
         resolved_conf_fragments = [
-            (parent_app + "/" + f) if not f.startswith("/") else f
+            f[2:].lstrip(":").replace(":", "/") if f.startswith("//") else ((parent_app + "/" + f) if not f.startswith("/") else f)
             for f in repo.get("conf_fragments", [])
         ]
         resolved_dtc_overlays = [
-            (parent_app + "/" + ov) if not ov.startswith("/") else ov
+            ov[2:].lstrip(":").replace(":", "/") if ov.startswith("//") else ((parent_app + "/" + ov) if not ov.startswith("/") else ov)
             for ov in repo.get("dtc_overlays", [])
         ]
 
@@ -869,6 +900,7 @@ def _zephyr_setup_core_impl(mctx):
             seen_custom_repo_names[resolved_name] = True
             resolved_repo = dict(repo)
             resolved_repo["name"] = resolved_name
+            resolved_repo["app_label"] = qual_helper_label
             resolved_repo["board_id"] = b_id
             resolved_repo["conf_fragments"] = resolved_conf_fragments
             resolved_repo["dtc_overlays"] = resolved_dtc_overlays
@@ -1049,8 +1081,10 @@ def _zephyr_setup_apps_impl(mctx):
             raw_meta = state.get("sysbuild_metadata", {}).get("raw_metadata", {}).get(app_pkg, {})
             safe_b = board_id_to_safe[board_id]
             board_overlays_map = raw_meta.get("board_overlays", {})
+            board_conf_frags_map = raw_meta.get("board_conf_fragments", {})
             board_shields_map = raw_meta.get("board_shields", {})
             dtc_overlays = list(raw_meta.get("overlays", []))
+            conf_fragments = list(raw_meta.get("conf_fragments", []))
             if board_id not in board_overlay_keys_cache:
                 board_name, qualifiers, board_rev = _parse_board_id(board_id)
                 board_overlay_keys_cache[board_id] = [
@@ -1062,6 +1096,9 @@ def _zephyr_setup_apps_impl(mctx):
                 for ov in board_overlays_map.get(k, []):
                     if ov not in dtc_overlays:
                         dtc_overlays.append(ov)
+                for cf in board_conf_frags_map.get(k, []):
+                    if cf not in conf_fragments:
+                        conf_fragments.append(cf)
 
             app_dir_label = discovered_apps.get(app_pkg, "")
             if app_dir_label.startswith("@") and not app_dir_label.startswith("@@//"):
@@ -1088,6 +1125,7 @@ def _zephyr_setup_apps_impl(mctx):
                 board_id = board_id,
                 board_dir = board_index.get(board_id, ""),
                 parent_platform = parent_platform,
+                conf_fragments = conf_fragments,
                 extra_kconfig = main_fragment,
                 dtc_overlays = dtc_overlays,
                 shields = shields,
@@ -1117,6 +1155,7 @@ def _zephyr_setup_apps_impl(mctx):
             dtc_overlays = repo.get("dtc_overlays", []),
             shields = repo.get("shields", []),
             extra_kconfig = repo.get("extra_kconfig", ""),
+            helper_name = repo.get("helper_name", ""),
             toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
         )
         all_repo_names.append(repo["name"])

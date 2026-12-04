@@ -370,6 +370,134 @@ helpers:
         self.assertEqual(output["custom_repos"][0]["shields"], ["ext_m2_wifi"])
 
 
+    def test_parse_conf_fragments_and_helper_overlays_and_shared_pkg(self):
+        app_path = os.path.join(self.test_dir, "conf_frag_app")
+        os.makedirs(os.path.join(app_path, "boards"))
+        with open(os.path.join(app_path, "sysbuild.yml"), "w", encoding="utf-8") as f:
+            f.write(
+                "conf_fragments:\n"
+                "  - common_extra.conf\n"
+                "helpers:\n"
+                "  cm52:\n"
+                '    target: "//apps/cm52:cm52"\n'
+                "    conf_fragments:\n"
+                "      - overlay-ext-wifi.conf\n"
+                "    overlays:\n"
+                "      - cm52_extra.overlay\n"
+                "  m52_same_pkg:\n"
+                '    target: "//apps/main:m52_app"\n'
+            )
+        with open(
+            os.path.join(app_path, "boards", "ref_dk_soc_b_cm85.sysbuild.yml"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("conf_fragments:\n  - overlay-ext-wifi.conf\n")
+
+        output = self.run_parser({"apps/main": app_path})
+        raw = output["raw_metadata"]["apps/main"]
+        self.assertEqual(raw["conf_fragments"], ["apps/main/common_extra.conf"])
+        self.assertEqual(
+            raw["board_conf_fragments"]["ref_dk_soc_b_cm85"],
+            ["apps/main/overlay-ext-wifi.conf"],
+        )
+        cm52_repos = [r for r in output["custom_repos"] if r["helper_name"] == "cm52"]
+        self.assertTrue(cm52_repos)
+        self.assertIn("overlay-ext-wifi.conf", cm52_repos[0]["conf_fragments"])
+        self.assertIn("cm52_extra.overlay", cm52_repos[0]["dtc_overlays"])
+        same_pkg_repos = [
+            r for r in output["custom_repos"] if r["helper_name"] == "m52_same_pkg"
+        ]
+        self.assertTrue(same_pkg_repos)
+
+    def test_sysbuild_app_overlay_triggers_custom_repo_without_dtc_overlays_override(self):
+        app_path = os.path.join(self.test_dir, "sb_app_ov")
+        sb_mcuboot_boards = os.path.join(app_path, "sysbuild", "mcuboot", "boards")
+        os.makedirs(sb_mcuboot_boards)
+        with open(os.path.join(app_path, "sysbuild.yml"), "w", encoding="utf-8") as f:
+            f.write(
+                "helpers:\n"
+                "  mcuboot:\n"
+                '    target: "@mcuboot//boot/zephyr:mcuboot"\n'
+            )
+        with open(
+            os.path.join(app_path, "sysbuild", "mcuboot", "app.overlay"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("/ {};\n")
+
+        # Even when app.overlay is the only sysbuild file, a custom repo is still
+        # created so discover_overlays() sees --sysbuild-app-dir, without adding
+        # app.overlay to dtc_overlays (where it would override board overlays).
+        output = self.run_parser({"apps/main": app_path})
+        mcuboot_repos = [
+            r for r in output["custom_repos"] if r["helper_name"] == "mcuboot"
+        ]
+        self.assertEqual(len(mcuboot_repos), 1)
+        self.assertNotIn(
+            "sysbuild/mcuboot/app.overlay", mcuboot_repos[0]["dtc_overlays"]
+        )
+
+        # Adding a board overlay keeps only the board overlay in dtc_overlays.
+        with open(
+            os.path.join(sb_mcuboot_boards, "my_board.overlay"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("/ {};\n")
+        output2 = self.run_parser({"apps/main": app_path})
+        board_repo = [
+            r
+            for r in output2["custom_repos"]
+            if r["helper_name"] == "mcuboot" and r["board_id"] == "my_board"
+        ]
+        self.assertEqual(len(board_repo), 1)
+        self.assertIn(
+            "sysbuild/mcuboot/boards/my_board.overlay",
+            board_repo[0]["dtc_overlays"],
+        )
+        self.assertNotIn(
+            "sysbuild/mcuboot/app.overlay",
+            board_repo[0]["dtc_overlays"],
+        )
+
+        # Adding sysbuild/mcuboot.overlay places it after boards/my_board.overlay.
+        with open(
+            os.path.join(app_path, "sysbuild", "mcuboot.overlay"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("/ {};\n")
+        output3 = self.run_parser({"apps/main": app_path})
+        board_repo3 = [
+            r
+            for r in output3["custom_repos"]
+            if r["helper_name"] == "mcuboot" and r["board_id"] == "my_board"
+        ]
+        self.assertEqual(
+            board_repo3[0]["dtc_overlays"],
+            [
+                "sysbuild/mcuboot/boards/my_board.overlay",
+                "sysbuild/mcuboot.overlay",
+            ],
+        )
+
+        # Root-package labels (//:file) normalize without a leading slash.
+        self.assertEqual(
+            parse_sysbuild_metadata._normalize_overlay_path(
+                "apps/main", "//:root.overlay"
+            ),
+            "root.overlay",
+        )
+        self.assertEqual(
+            parse_sysbuild_metadata._normalize_overlay_path(
+                "apps/main", "//pkg/sub:ov.overlay"
+            ),
+            "pkg/sub/ov.overlay",
+        )
+
+
 class TestParseSysbuildMetadataDeps(unittest.TestCase):
     """Tests for --deps-out / --dirs-out."""
 

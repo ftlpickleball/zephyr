@@ -51,6 +51,7 @@ def get_kconfig_args(
         board_dir = None,
         parent_platform = None,
         app_name = None,
+        helper_name = None,
         board_dirs = [],
         oot_dts_roots = [],
         build_files = [],
@@ -82,6 +83,8 @@ def get_kconfig_args(
         args.extend(["--parent-platform", str(parent_platform)])
     if app_name:
         args.extend(["--app-name", app_name])
+    if helper_name:
+        args.extend(["--helper-name", helper_name])
 
     if board_dirs:
         args.append("--board-dirs")

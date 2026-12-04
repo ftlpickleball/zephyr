@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--kconfig-symbols-file", default=None)
     parser.add_argument("--kconfig-dts-file", default=None)
     parser.add_argument("--app-name", default="zephyr_app")
+    parser.add_argument("--helper-name", default="")
     parser.add_argument("--toolchain-variant", default=None)
     parser.add_argument("--conf-fragments", nargs="+", default=[])
     parser.add_argument("--forced-conf-fragments", nargs="+", default=[])
@@ -449,10 +450,11 @@ def _is_mcuboot_app_dir(abs_app_dir):
     return False
 
 
-def _resolve_effective_app_name(app_dir, app_name="", zephyr_base=""):
+def _resolve_effective_app_name(app_dir, app_name="", zephyr_base="", helper_name=""):
     clean_name = app_name if isinstance(app_name, str) else ""
+    clean_helper = helper_name if isinstance(helper_name, str) else ""
     if not isinstance(app_dir, (str, os.PathLike)) or not app_dir:
-        return clean_name
+        return clean_helper or clean_name
     abs_app_dir = os.path.abspath(str(app_dir)).replace("\\", "/")
     is_in_tree_test_or_sample = False
     if isinstance(zephyr_base, (str, os.PathLike)) and zephyr_base:
@@ -461,10 +463,20 @@ def _resolve_effective_app_name(app_dir, app_name="", zephyr_base=""):
             (abs_zb + "/tests/", abs_zb + "/samples/")
         )
     if not is_in_tree_test_or_sample and (
-        clean_name == "mcuboot" or _is_mcuboot_app_dir(abs_app_dir)
+        clean_name == "mcuboot"
+        or clean_helper == "mcuboot"
+        or _is_mcuboot_app_dir(abs_app_dir)
     ):
         return "mcuboot"
-    return clean_name
+    return clean_helper or clean_name
+
+
+def _is_sysbuild_child_domain(app_dir, sysbuild_app_dir, helper_name=""):
+    if not isinstance(sysbuild_app_dir, (str, os.PathLike)) or not sysbuild_app_dir:
+        return False
+    if isinstance(helper_name, str) and bool(helper_name):
+        return True
+    return os.path.abspath(str(sysbuild_app_dir)) != os.path.abspath(str(app_dir))
 
 
 def discover_overlays(
@@ -479,9 +491,20 @@ def discover_overlays(
     sysbuild_app_dir=None,
     zephyr_base="",
     resolved_shields=None,
+    helper_name="",
 ):
     overlays = []
-    eff_app_name = _resolve_effective_app_name(app_dir, app_name, zephyr_base)
+    eff_app_name = _resolve_effective_app_name(
+        app_dir, app_name, zephyr_base, helper_name
+    )
+    is_sb_child = _is_sysbuild_child_domain(app_dir, sysbuild_app_dir, helper_name)
+    config_dir = str(app_dir)
+    if is_sb_child and eff_app_name:
+        sb_img_dir_probe = os.path.join(str(sysbuild_app_dir), "sysbuild", eff_app_name)
+        sb_img_prj_probe = os.path.join(sb_img_dir_probe, "prj.conf")
+        tracker.add(sb_img_prj_probe)
+        if os.path.isfile(sb_img_prj_probe):
+            config_dir = sb_img_dir_probe
 
     # 1. Board-level revision overlays in board_dir
     board_rev_overlays = discovery_utils.get_board_revision_overlays(
@@ -516,8 +539,8 @@ def discover_overlays(
             if board_app_overlay not in overlays:
                 overlays.append(board_app_overlay)
 
-    # 3. App-level board overlays in app_dir/boards/ (precedence: base -> qualified -> revision -> qualified revision)
-    app_boards_dir = os.path.join(app_dir, "boards")
+    # 3. App-level board overlays in config_dir/boards/ (precedence: base -> qualified -> revision -> qualified revision)
+    app_boards_dir = os.path.join(config_dir, "boards")
     app_board_overlays_found = False
     for cand_file in discovery_utils.get_app_board_override_candidates(
         board_name, board_qualifiers, board_revision, "overlay"
@@ -531,19 +554,15 @@ def discover_overlays(
 
     # 4. Companion / bootloader overlays in parent <sysbuild_app_dir>/sysbuild/
     sysbuild_overlays_found = False
-    if (
-        isinstance(sysbuild_app_dir, (str, os.PathLike))
-        and sysbuild_app_dir
-        and os.path.abspath(str(sysbuild_app_dir)) != os.path.abspath(str(app_dir))
-        and eff_app_name
-    ):
+    if is_sb_child and eff_app_name:
         sb_dir = os.path.join(str(sysbuild_app_dir), "sysbuild")
         sb_img_dir = os.path.join(sb_dir, eff_app_name)
-        sb_overlay_cands = [os.path.join(sb_img_dir, "app.overlay")]
-        for cand_file in discovery_utils.get_app_board_override_candidates(
-            board_name, board_qualifiers, board_revision, "overlay"
-        ):
-            sb_overlay_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        sb_overlay_cands = []
+        if os.path.abspath(config_dir) != os.path.abspath(sb_img_dir):
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "overlay"
+            ):
+                sb_overlay_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
         sb_overlay_cands.append(os.path.join(sb_dir, f"{eff_app_name}.overlay"))
         if board_revision:
             sb_overlay_cands.append(
@@ -555,6 +574,16 @@ def discover_overlays(
                 sysbuild_overlays_found = True
                 if cand_path not in overlays:
                     overlays.append(cand_path)
+        if (
+            not sysbuild_overlays_found
+            and os.path.abspath(config_dir) != os.path.abspath(sb_img_dir)
+        ):
+            sb_app_overlay = os.path.join(sb_img_dir, "app.overlay")
+            tracker.add(sb_app_overlay)
+            if os.path.exists(sb_app_overlay):
+                sysbuild_overlays_found = True
+                if sb_app_overlay not in overlays:
+                    overlays.append(sb_app_overlay)
 
     # 5. Default app overlay (fallback only when no board-specific or sysbuild overlay exists)
     if (
@@ -562,7 +591,7 @@ def discover_overlays(
         and not app_board_overlays_found
         and not sysbuild_overlays_found
     ):
-        app_overlay = os.path.join(app_dir, "app.overlay")
+        app_overlay = os.path.join(config_dir, "app.overlay")
         tracker.add(app_overlay)
         if os.path.exists(app_overlay) and app_overlay not in overlays:
             overlays.append(app_overlay)
@@ -650,11 +679,15 @@ def preprocess_dts(
         sysbuild_app_dir=getattr(args, "sysbuild_app_dir", None),
         zephyr_base=zephyr_base,
         resolved_shields=resolved_shields,
+        helper_name=getattr(args, "helper_name", ""),
     )
+    seen_real_overlays = {os.path.realpath(ov) for ov in overlays}
     for extra_overlay in _list_attr(args, "dtc_overlays"):
         tracker.add(extra_overlay)
-        if os.path.exists(extra_overlay) and extra_overlay not in overlays:
+        real_ov = os.path.realpath(extra_overlay)
+        if os.path.exists(extra_overlay) and real_ov not in seen_real_overlays:
             overlays.append(extra_overlay)
+            seen_real_overlays.add(real_ov)
 
     dts_input_path = os.path.join(output_dir, "dts_input.c")
     os.makedirs(output_dir, exist_ok=True)
@@ -1132,27 +1165,40 @@ def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
         if rev_defconfig not in conf_files:
             conf_files.append(rev_defconfig)
 
-    # 4. Base application prj.conf and Kconfig
-    prj_conf = os.path.join(args.app_dir, "prj.conf")
+    eff_app_name = _resolve_effective_app_name(
+        args.app_dir,
+        getattr(args, "app_name", ""),
+        getattr(args, "zephyr_base", ""),
+        getattr(args, "helper_name", ""),
+    )
+    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
+    is_sb_child = _is_sysbuild_child_domain(
+        args.app_dir, raw_sb_app_dir, getattr(args, "helper_name", "")
+    )
+    config_dir = str(args.app_dir)
+    if is_sb_child and eff_app_name:
+        sb_img_dir_probe = os.path.join(str(raw_sb_app_dir), "sysbuild", eff_app_name)
+        sb_img_prj_probe = os.path.join(sb_img_dir_probe, "prj.conf")
+        tracker.add(sb_img_prj_probe)
+        if os.path.isfile(sb_img_prj_probe):
+            config_dir = sb_img_dir_probe
+
+    # 4. Base application (or sysbuild/<image>) prj.conf and Kconfig
+    prj_conf = os.path.join(config_dir, "prj.conf")
     tracker.add(prj_conf, os.path.join(args.app_dir, "Kconfig"))
     if os.path.exists(prj_conf):
         conf_files.append(prj_conf)
 
     # 4b. Board-level app-named conf in board_dir (e.g., <board_dir>/mcuboot.conf),
     # merged after prj.conf so board defaults override upstream prj.conf.
-    eff_app_name = _resolve_effective_app_name(
-        args.app_dir,
-        getattr(args, "app_name", ""),
-        getattr(args, "zephyr_base", ""),
-    )
     if board_dir and eff_app_name:
         board_app_conf = os.path.join(board_dir, f"{eff_app_name}.conf")
         tracker.add(board_app_conf)
         if os.path.exists(board_app_conf) and board_app_conf not in conf_files:
             conf_files.append(board_app_conf)
 
-    # 5. Application board conf candidates (precedence: base -> qualified -> revision -> qualified revision)
-    app_boards_dir = os.path.join(args.app_dir, "boards")
+    # 5. Application (or sysbuild/<image>) board conf candidates
+    app_boards_dir = os.path.join(config_dir, "boards")
     for conf_file in discovery_utils.get_app_board_override_candidates(
         board_name, board_qualifiers, board_revision, "conf"
     ):
@@ -1160,6 +1206,16 @@ def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
         tracker.add(conf_path)
         if os.path.exists(conf_path) and conf_path not in conf_files:
             conf_files.append(conf_path)
+    if is_sb_child and eff_app_name:
+        sb_img_dir = os.path.join(str(raw_sb_app_dir), "sysbuild", eff_app_name)
+        if os.path.abspath(config_dir) != os.path.abspath(sb_img_dir):
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cand_path = os.path.join(sb_img_dir, "boards", cand_file)
+                tracker.add(cand_path)
+                if os.path.exists(cand_path) and cand_path not in conf_files:
+                    conf_files.append(cand_path)
 
     # 5b. Shield conf fragments (<shield_dir>/<shield>.conf, boards/<cand>.conf, boards/<shield>/<cand>.conf)
     shields = _extract_shields(args)
@@ -1186,23 +1242,10 @@ def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
             if shield_conf not in conf_files:
                 conf_files.append(shield_conf)
 
-    # 6. Companion / bootloader conf fragments in parent <sysbuild_app_dir>/sysbuild/,
-    # merged after <board_dir>/<app>.conf so app sysbuild fragments can override board defaults.
-    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
-    if (
-        isinstance(raw_sb_app_dir, (str, os.PathLike))
-        and raw_sb_app_dir
-        and os.path.abspath(str(raw_sb_app_dir)) != os.path.abspath(str(args.app_dir))
-        and eff_app_name
-    ):
+    # 6. Companion / bootloader EXTRA_CONF_FILE fragments in <sysbuild_app_dir>/sysbuild/
+    if is_sb_child and eff_app_name:
         sb_dir = os.path.join(str(raw_sb_app_dir), "sysbuild")
-        sb_img_dir = os.path.join(sb_dir, eff_app_name)
-        sb_conf_cands = [os.path.join(sb_img_dir, "prj.conf")]
-        for cand_file in discovery_utils.get_app_board_override_candidates(
-            board_name, board_qualifiers, board_revision, "conf"
-        ):
-            sb_conf_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
-        sb_conf_cands.append(os.path.join(sb_dir, f"{eff_app_name}.conf"))
+        sb_conf_cands = [os.path.join(sb_dir, f"{eff_app_name}.conf")]
         if board_revision:
             sb_conf_cands.append(
                 os.path.join(sb_dir, f"{eff_app_name}_{board_revision}.conf")
@@ -1387,22 +1430,26 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
 
     raw_app_name = getattr(args, "app_name", "")
     app_name = raw_app_name if isinstance(raw_app_name, str) else ""
+    raw_helper_name = getattr(args, "helper_name", "")
+    helper_name = raw_helper_name if isinstance(raw_helper_name, str) else ""
     abs_app_dir = os.path.abspath(args.app_dir).replace("\\", "/")
     abs_zephyr_base = os.path.abspath(zephyr_base).replace("\\", "/").rstrip("/")
     is_in_tree_test_or_sample = abs_app_dir.startswith(
         (abs_zephyr_base + "/tests/", abs_zephyr_base + "/samples/")
     )
     raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
-    has_parent_sb_app = (
-        isinstance(raw_sb_app_dir, str)
-        and bool(raw_sb_app_dir)
-        and os.path.abspath(raw_sb_app_dir) != os.path.abspath(args.app_dir)
+    has_parent_sb_app = _is_sysbuild_child_domain(
+        args.app_dir, raw_sb_app_dir, helper_name
     )
     if not is_in_tree_test_or_sample and (
-        app_name == "mcuboot" or _is_mcuboot_app_dir(abs_app_dir)
+        app_name == "mcuboot"
+        or helper_name == "mcuboot"
+        or _is_mcuboot_app_dir(abs_app_dir)
     ):
         image_type = "BOOTLOADER"
-    elif not is_in_tree_test_or_sample and app_name == "firmware_loader":
+    elif not is_in_tree_test_or_sample and (
+        app_name == "firmware_loader" or helper_name == "firmware_loader"
+    ):
         image_type = "FIRMWARE_LOADER"
     elif has_parent_sb_app:
         image_type = "COMPANION"

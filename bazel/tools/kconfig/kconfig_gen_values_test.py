@@ -2078,6 +2078,271 @@ class TestKconfigGenValues(unittest.TestCase):
                 )
             )
 
+    def test_helper_name_arg_and_shared_app_dir_child_domain(self):
+        app_dir = Path(self.test_dir) / "shared_pkg_app"
+        app_dir.mkdir()
+        (app_dir / "sysbuild.conf").write_text("SB_CONFIG_BOOTLOADER_MCUBOOT=y\n")
+        board_dir = self.zephyr_base / "boards" / "arm" / "nrf52840dk"
+
+        with patch(
+            "sys.argv",
+            [
+                "kconfig_gen_values.py",
+                "--zephyr-base",
+                str(self.zephyr_base),
+                "--app-dir",
+                str(app_dir),
+                "--board",
+                "nrf52840dk",
+                "--board-dir",
+                str(board_dir),
+                "--parent-platform",
+                "//platforms:test",
+                "--output-dir",
+                os.path.join(self.test_dir, "out_helper"),
+                "--sysbuild-app-dir",
+                str(app_dir),
+                "--helper-name",
+                "cm52",
+            ],
+        ):
+            parsed = kconfig_gen_values.parse_args()
+        self.assertEqual(parsed.helper_name, "cm52")
+
+        # Parent and helper share app_dir: child domain only when helper_name is set
+        self.assertFalse(
+            kconfig_gen_values._is_sysbuild_child_domain(str(app_dir), str(app_dir), "")
+        )
+        self.assertTrue(
+            kconfig_gen_values._is_sysbuild_child_domain(
+                str(app_dir), str(app_dir), "cm52"
+            )
+        )
+        self.assertEqual(
+            kconfig_gen_values._resolve_effective_app_name(
+                str(app_dir), "m52_app", str(self.zephyr_base), "cm52"
+            ),
+            "cm52",
+        )
+
+        # Verify shared-app_dir helper resolves as COMPANION (no MAIN BOOTLOADER_MCUBOOT)
+        sb_kconfig_dir = self.zephyr_base / "share" / "sysbuild"
+        sb_kconfig_dir.mkdir(parents=True, exist_ok=True)
+        (sb_kconfig_dir / "Kconfig").write_text(
+            'config BOOTLOADER_MCUBOOT\n\tbool "MCUboot"\n'
+        )
+        sb_kconf = self._make_sb_kconf({"BOOTLOADER_MCUBOOT": "y"})
+        sb_kconf.kconfig_filenames = [str(sb_kconfig_dir / "Kconfig")]
+        self.kconfig_mock.Kconfig.return_value = sb_kconf
+        out_dir = Path(self.test_dir) / "out_companion"
+        out_dir.mkdir()
+        tracker = kconfig_utils.InputRecorder()
+        with patch.dict(os.environ, {"BOARD": "nrf52840dk", "srctree": str(self.zephyr_base)}, clear=False):
+            forced_path = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                parsed,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+        # COMPANION receives no MAIN MCUboot forced configs
+        self.assertIsNone(forced_path)
+
+        # Contrast: without --helper-name, same app_dir resolves as MAIN and emits BOOTLOADER_MCUBOOT
+        parsed_main = MagicMock()
+        parsed_main.app_dir = str(app_dir)
+        parsed_main.app_name = "main"
+        parsed_main.helper_name = ""
+        parsed_main.sysbuild_app_dir = str(app_dir)
+        parsed_main.forced_conf_fragments = []
+        with patch.dict(os.environ, {"BOARD": "nrf52840dk", "srctree": str(self.zephyr_base)}, clear=False):
+            forced_main = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                parsed_main,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+        self.assertIsNotNone(forced_main)
+        self.assertIn("CONFIG_BOOTLOADER_MCUBOOT=y", Path(forced_main).read_text())
+
+    def test_sysbuild_application_config_dir_kconfig_and_overlay_precedence(self):
+        board_dir = self.zephyr_base / "boards" / "custom" / "ref_dk"
+        board_dir.mkdir(parents=True, exist_ok=True)
+        (board_dir / "ref_dk.dts").write_text('/dts-v1/;\n/ { base_node {}; };\n')
+        (board_dir / "ref_dk_defconfig").write_text("CONFIG_BOARD_BASE=y\n")
+        (board_dir / "cm52.conf").write_text("CONFIG_BOARD_HELPER=y\n")
+
+        # Shield under OOT boards root
+        oot_root = Path(self.test_dir) / "oot_sb_shield"
+        sh_dir = oot_root / "boards" / "shields" / "my_shield"
+        sh_dir.mkdir(parents=True)
+        (sh_dir / "shield.yml").write_text("shield:\n  name: my_shield\n")
+        sh_conf = sh_dir / "my_shield.conf"
+        sh_conf.write_text("CONFIG_SHIELD_OPT=y\n")
+
+        # Helper app and parent sysbuild app
+        helper_app = Path(self.test_dir) / "apps" / "cm52"
+        helper_app.mkdir(parents=True)
+        (helper_app / "prj.conf").write_text("CONFIG_HELPER_DEFAULT_PRJ=y\n")
+
+        parent_app = Path(self.test_dir) / "apps" / "main"
+        sb_img_dir = parent_app / "sysbuild" / "cm52"
+        sb_img_boards = sb_img_dir / "boards"
+        sb_img_boards.mkdir(parents=True)
+        sb_prj = sb_img_dir / "prj.conf"
+        sb_prj.write_text("CONFIG_SB_IMG_PRJ=y\n")
+        sb_board_conf = sb_img_boards / "ref_dk.conf"
+        sb_board_conf.write_text("CONFIG_SB_IMG_BOARD=y\n")
+        sb_extra_conf = parent_app / "sysbuild" / "cm52.conf"
+        sb_extra_conf.write_text("CONFIG_SB_EXTRA=y\n")
+
+        args = MagicMock()
+        args.board = "ref_dk"
+        args.app_dir = str(helper_app)
+        args.app_name = "cm52"
+        args.helper_name = "cm52"
+        args.sysbuild_app_dir = str(parent_app)
+        args.zephyr_base = str(self.zephyr_base)
+        args.shields = ["my_shield"]
+        args.oot_dts_roots = [str(oot_root)]
+        args.modules = []
+        args.dtc_overlays = []
+
+        tracker = kconfig_utils.InputRecorder()
+        with patch.dict(
+            os.environ,
+            {"BOARD": "ref_dk", "BOARD_QUALIFIERS": "", "BOARD_REVISION": ""},
+            clear=False,
+        ):
+            # 1. Kconfig fragment ordering: sysbuild/<image>/prj.conf replaces
+            # helper_app/prj.conf and precedes board_app, board, shield, and sysbuild/<image>.conf.
+            confs = kconfig_gen_values.get_conf_files(
+                args, str(board_dir), tracker=tracker
+            )
+            self.assertEqual(
+                confs,
+                [
+                    str(board_dir / "ref_dk_defconfig"),
+                    str(sb_prj),
+                    str(board_dir / "cm52.conf"),
+                    str(sb_board_conf),
+                    str(sh_conf.resolve()),
+                    str(sb_extra_conf),
+                ],
+            )
+            self.assertNotIn(str(helper_app / "prj.conf"), confs)
+
+            # 2. DTS overlay precedence with APPLICATION_CONFIG_DIR = sysbuild/cm52:
+            # 2a. Only app.overlay exists -> used as fallback.
+            sb_app_ov = sb_img_dir / "app.overlay"
+            sb_app_ov.write_text('/ { from_app_overlay {}; };\n')
+            ovs_fallback = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_fallback, [str(sb_app_ov)])
+
+            # 2b. Adding sysbuild/cm52/boards/ref_dk.overlay suppresses app.overlay.
+            sb_board_ov = sb_img_boards / "ref_dk.overlay"
+            sb_board_ov.write_text('/ { from_board_overlay {}; };\n')
+            ovs_board = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_board, [str(sb_board_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_board)
+
+            # 2c. Adding sysbuild/cm52.overlay applies after boards/ref_dk.overlay
+            # and still suppresses app.overlay.
+            sb_extra_ov = parent_app / "sysbuild" / "cm52.overlay"
+            sb_extra_ov.write_text('/ { from_sb_extra_overlay {}; };\n')
+            ovs_extra = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_extra, [str(sb_board_ov), str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_extra)
+
+            # 2d. Removing board overlay leaves sysbuild/cm52.overlay suppressing app.overlay.
+            sb_board_ov.unlink()
+            ovs_extra_only = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_extra_only, [str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_extra_only)
+
+            # 2e. Without sysbuild/cm52/prj.conf (config_dir != sb_img_dir),
+            # boards/ref_dk.overlay + sysbuild/cm52.overlay still suppress app.overlay.
+            sb_prj.unlink()
+            sb_board_ov.write_text('/ { from_board_overlay {}; };\n')
+            ovs_no_prj_board = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_no_prj_board, [str(sb_board_ov), str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_no_prj_board)
+
+            # 2f. Without sysbuild/cm52/prj.conf and without board/extra overlays,
+            # sysbuild/cm52/app.overlay is used as fallback (and shadows helper app.overlay).
+            sb_board_ov.unlink()
+            sb_extra_ov.unlink()
+            (helper_app / "app.overlay").write_text('/ { from_helper_app {}; };\n')
+            ovs_no_prj_fallback = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_no_prj_fallback, [str(sb_app_ov)])
+
 
 if __name__ == '__main__':
     unittest.main()
