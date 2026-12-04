@@ -4,6 +4,7 @@
 # in zephyr-bazel.
 
 load("@bazel_skylib//lib:selects.bzl", "selects")
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//bazel:cc.bzl", "zephyr_cc_library")
 
 package(default_visibility = ["//:__subpackages__"])
@@ -209,6 +210,7 @@ zephyr_cc_library(
         allow_empty = True,
     ),
     deps = [
+        "//subsys/net/l2:hdrs",
         "//" + package_name() + "/dsa",
         "//" + package_name() + "/phy",
         "//" + package_name() + "/eth_nxp_enet_qos",
@@ -251,6 +253,9 @@ zephyr_cc_library(
         ["*.h"],
         allow_empty = True,
     ),
+    deps = [
+        "//subsys/net/l2:hdrs",
+    ],
 )
 
 zephyr_cc_library(
@@ -277,6 +282,9 @@ zephyr_cc_library(
         ["*.h"],
         allow_empty = True,
     ),
+    deps = [
+        "//subsys/net/l2:hdrs",
+    ],
 )
 
 zephyr_cc_library(
@@ -288,4 +296,16 @@ zephyr_cc_library(
         ["*.h"],
         allow_empty = True,
     ),
+    deps = [
+        "//subsys/net/l2:hdrs",
+    ],
+)
+
+cc_library(
+    name = "hdrs",
+    hdrs = glob(
+        ["*.h"],
+        allow_empty = True,
+    ),
+    visibility = ["//drivers/ethernet:__subpackages__"],
 )
