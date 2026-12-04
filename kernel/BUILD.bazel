@@ -66,7 +66,6 @@ cc_library(
     }),
     features = ["zephyr_warning_suppressions"],
     srcs = [
-        "banner.c",
         "busy_wait.c",
         "device.c",
         "errno.c",
@@ -82,6 +81,9 @@ cc_library(
         # C-to-C++ bridge when //kernel is whole-archived.
         "@zephyr_kconfig//:CONFIG_ARCH_POSIX=true": [],
         "//conditions:default": ["main_weak.c"],
+    }) + select({
+        "//conditions:default": ["banner.c"],
+        "@zephyr_kconfig//:CONFIG_MCUBOOT_BOOT_BANNER=true": [],
     }) + select({
         "//conditions:default": [
             "nothread.c",
