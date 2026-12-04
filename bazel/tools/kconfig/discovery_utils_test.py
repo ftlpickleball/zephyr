@@ -219,5 +219,135 @@ class TestDiscoveryUtils(unittest.TestCase):
             "1.0.0",
         )
 
+    def test_discover_and_resolve_shields_and_candidates(self):
+        zb = os.path.join(self.test_dir, "zephyr")
+        ws_dir = os.path.join(zb, "boards", "shields", "waveshare_dsi_lcd")
+        os.makedirs(
+            os.path.join(ws_dir, "boards", "waveshare_13_3inch_dsi_lcd")
+        )
+        with open(os.path.join(ws_dir, "shield.yml"), "w") as f:
+            f.write(
+                "shields:\n"
+                "  - name: waveshare_7inch_dsi_lcd_c\n"
+                "  - name: waveshare_13_3inch_dsi_lcd\n"
+            )
+        open(os.path.join(ws_dir, "Kconfig.shield"), "w").close()
+        ws_main_ov = os.path.join(ws_dir, "waveshare_13_3inch_dsi_lcd.overlay")
+        ws_board_ov = os.path.join(
+            ws_dir,
+            "boards",
+            "waveshare_13_3inch_dsi_lcd",
+            "custom_dk_soc_a_cm85.overlay",
+        )
+        open(ws_main_ov, "w").close()
+        open(ws_board_ov, "w").close()
+
+        oot_root = os.path.join(self.test_dir, "oot_root")
+        m2_dir = os.path.join(oot_root, "boards", "shields", "ext_m2_wifi_bt")
+        os.makedirs(os.path.join(m2_dir, "boards", "ext_m2_wifi"))
+        with open(os.path.join(m2_dir, "shield.yml"), "w") as f:
+            f.write("shield:\n  name: ext_m2_wifi\n")
+        m2_kshield = os.path.join(m2_dir, "Kconfig.shield")
+        m2_kdef = os.path.join(m2_dir, "Kconfig.defconfig")
+        m2_main_ov = os.path.join(m2_dir, "ext_m2_wifi.overlay")
+        m2_board_ov = os.path.join(
+            m2_dir, "boards", "ext_m2_wifi", "custom_dk_soc_a_cm85.overlay"
+        )
+        m2_conf = os.path.join(m2_dir, "ext_m2_wifi.conf")
+        for p in (m2_kshield, m2_kdef, m2_main_ov, m2_board_ov, m2_conf):
+            open(p, "w").close()
+
+        # Legacy shield directory (no shield.yml, Kconfig.shield + *.overlay)
+        leg_dir = os.path.join(oot_root, "boards", "shields", "legacy_sh")
+        os.makedirs(leg_dir)
+        open(os.path.join(leg_dir, "Kconfig.shield"), "w").close()
+        open(os.path.join(leg_dir, "legacy_one.overlay"), "w").close()
+
+        # OOT Kconfig discovery excludes zephyr_base shields and finds OOT shields
+        oot_ks, oot_kd = discovery_utils.discover_oot_shield_kconfigs(
+            zb, [oot_root, os.path.join(zb, "boards")], []
+        )
+        self.assertEqual(
+            oot_ks,
+            sorted([
+                os.path.abspath(m2_kshield),
+                os.path.abspath(os.path.join(leg_dir, "Kconfig.shield")),
+            ]),
+        )
+        self.assertEqual(oot_kd, [os.path.abspath(m2_kdef)])
+
+        # Empty shields list returns immediately
+        self.assertEqual(
+            discovery_utils.resolve_shields([], zb, [oot_root]), ([], [])
+        )
+
+        resolved, s_dirs = discovery_utils.resolve_shields(
+            ["waveshare_13_3inch_dsi_lcd", "ext_m2_wifi", "legacy_one"],
+            zb,
+            [oot_root],
+        )
+        self.assertEqual(
+            resolved,
+            [
+                ("waveshare_13_3inch_dsi_lcd", os.path.abspath(ws_dir)),
+                ("ext_m2_wifi", os.path.abspath(m2_dir)),
+                ("legacy_one", os.path.abspath(leg_dir)),
+            ],
+        )
+        self.assertEqual(
+            s_dirs,
+            [
+                os.path.abspath(ws_dir),
+                os.path.abspath(m2_dir),
+                os.path.abspath(leg_dir),
+            ],
+        )
+
+        overlays = discovery_utils.get_shield_overlays(
+            resolved[:2], "custom_dk", "soc_a/cm85", "revC"
+        )
+        self.assertEqual(
+            overlays,
+            [
+                os.path.abspath(ws_main_ov),
+                os.path.abspath(ws_board_ov),
+                os.path.abspath(m2_main_ov),
+                os.path.abspath(m2_board_ov),
+            ],
+        )
+        confs = discovery_utils.get_shield_confs(
+            resolved[:2], "custom_dk", "soc_a/cm85", "revC"
+        )
+        self.assertEqual(confs, [os.path.abspath(m2_conf)])
+
+        with self.assertRaises(RuntimeError):
+            discovery_utils.resolve_shields(["nonexistent_shield"], zb, [oot_root])
+
+
+    def test_shield_board_candidates_short_and_non_cumulative(self):
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sdir = os.path.join(tmpdir, "boards", "shields", "nrf7002eb2")
+            os.makedirs(os.path.join(sdir, "boards"))
+            Path(sdir, "shield.yml").write_text("shield:\n  name: nrf7002eb2\n", encoding="utf-8")
+            cpuapp_ov = os.path.join(sdir, "boards", "nrf54l15dk_nrf54l15_cpuapp.overlay")
+            cpuapp_ns_ov = os.path.join(sdir, "boards", "nrf54l15dk_nrf54l15_cpuapp_ns.overlay")
+            short_ov = os.path.join(sdir, "boards", "arduino_giga_r1_m7.overlay")
+            for p in (cpuapp_ov, cpuapp_ns_ov, short_ov):
+                Path(p).write_text("/* overlay */\n", encoding="utf-8")
+
+            resolved, _ = discovery_utils.resolve_shields(["nrf7002eb2"], tmpdir)
+            ns_overlays = discovery_utils.get_shield_overlays(
+                resolved, "nrf54l15dk", "nrf54l15/cpuapp/ns"
+            )
+            self.assertEqual(ns_overlays, [cpuapp_ns_ov])
+
+            short_overlays = discovery_utils.get_shield_overlays(
+                resolved, "arduino_giga_r1", "stm32h747xx/m7"
+            )
+            self.assertEqual(short_overlays, [short_ov])
+
+
 if __name__ == '__main__':
     unittest.main()

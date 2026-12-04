@@ -53,14 +53,32 @@ def _normalize_overlay_path(app_pkg, ov):
     return ov
 
 
+def _normalize_shields_field(raw_shields):
+    if isinstance(raw_shields, str):
+        items = re.split(r"[;,\s]+", raw_shields.strip())
+    elif isinstance(raw_shields, list):
+        items = []
+        for entry in raw_shields:
+            if isinstance(entry, str):
+                items.extend(re.split(r"[;,\s]+", entry.strip()))
+    else:
+        return []
+    result = []
+    for item in items:
+        if item and item not in result:
+            result.append(item)
+    return result
+
+
 def _parse_sysbuild_dict(content, app_pkg):
     if not isinstance(content, dict):
-        return [], {}
+        return [], [], {}
     overlays = []
     if isinstance(content.get("overlays"), list):
         overlays = [
             _normalize_overlay_path(app_pkg, ov) for ov in content["overlays"]
         ]
+    shields = _normalize_shields_field(content.get("shields"))
     helpers = {}
     if isinstance(content.get("helpers"), dict):
         helpers = {
@@ -71,7 +89,7 @@ def _parse_sysbuild_dict(content, app_pkg):
         if top_cond:
             for h in helpers.values():
                 h.setdefault("condition", top_cond)
-    return overlays, helpers
+    return overlays, shields, helpers
 
 
 _MCUBOOT_MODE_BOOTLOADER_MAP = {
@@ -294,15 +312,19 @@ def main(argv=None):
             "board_helpers": {},
             "overlays": [],
             "board_overlays": {},
+            "shields": [],
+            "board_shields": {},
         }
 
         global_file = os.path.join(app_path, "sysbuild.yml")
         deps.add_file(global_file)
         if os.path.exists(global_file):
             content = parse_sysbuild_yaml(global_file)
-            overlays, helpers = _parse_sysbuild_dict(content, app_pkg)
+            overlays, shields, helpers = _parse_sysbuild_dict(content, app_pkg)
             if overlays:
                 app_graph["overlays"] = overlays
+            if shields:
+                app_graph["shields"] = shields
             if helpers:
                 app_graph["helpers"] = helpers
 
@@ -319,9 +341,13 @@ def main(argv=None):
                 filename = os.path.basename(board_file)
                 board_name = filename.replace(".sysbuild.yml", "")
                 content = parse_sysbuild_yaml(board_file)
-                overlays, helpers = _parse_sysbuild_dict(content, app_pkg)
+                overlays, shields, helpers = _parse_sysbuild_dict(
+                    content, app_pkg
+                )
                 if overlays:
                     app_graph["board_overlays"][board_name] = overlays
+                if shields:
+                    app_graph["board_shields"][board_name] = shields
                 if helpers:
                     app_graph["board_helpers"][board_name] = helpers
 
@@ -330,6 +356,8 @@ def main(argv=None):
             or app_graph["board_helpers"]
             or app_graph["overlays"]
             or app_graph["board_overlays"]
+            or app_graph["shields"]
+            or app_graph["board_shields"]
         ):
             raw_metadata[app_pkg] = app_graph
 
@@ -347,6 +375,9 @@ def main(argv=None):
             continue
 
         app_graph = raw_metadata[app_pkg]
+        if not app_graph["helpers"] and not app_graph["board_helpers"]:
+            continue
+
         app_fragments = translated_confs.get(app_pkg, {})
         kconfig_sysbuild = os.path.join(app_path, "Kconfig.sysbuild")
         deps.add_file(kconfig_sysbuild)
@@ -488,11 +519,15 @@ def main(argv=None):
                 helper_fragment = app_fragments.get(helper_name, "")
                 if not helper_fragment and target_app_name:
                     helper_fragment = app_fragments.get(target_app_name, "")
+                helper_shields = _normalize_shields_field(
+                    helper_config.get("shields")
+                )
 
                 if (
                     conf_fragments
                     or dtc_overlays
                     or helper_fragment
+                    or helper_shields
                     or has_kconfig_sysbuild
                     or (
                         has_sysbuild_conf
@@ -509,7 +544,7 @@ def main(argv=None):
                     safe_board = sanitize_board_id(helper_board_id)
                     repo_name = f"zc_{path_hash}_{safe_board}"
 
-                    repos_to_declare.append({
+                    repo_entry = {
                         "name": repo_name,
                         "app_label": helper_target,
                         "board_id": helper_board_id,
@@ -519,7 +554,10 @@ def main(argv=None):
                         "extra_kconfig": helper_fragment,
                         "parent_app": app_pkg,
                         "helper_name": helper_name,
-                    })
+                    }
+                    if helper_shields:
+                        repo_entry["shields"] = helper_shields
+                    repos_to_declare.append(repo_entry)
 
     results = {
         "raw_metadata": raw_metadata,

@@ -22,6 +22,8 @@ def _filter_zc_deps_test_impl(ctx):
         _BOARD + "Kconfig.defconfig",
         # DTS, conf, header, Python files and hardware/module metadata.
         _ZEPHYR + "dts/arm/armv7-m.dtsi",
+        _ZEPHYR + "boards/shields/waveshare_dsi_lcd/shield.yml",
+        _ZEPHYR + "boards/shields/legacy_shield/shield.yaml",
         _ZEPHYR + "soc/ti/lm3s6965/soc.yml",
         _ZEPHYR + "modules/foo/zephyr/module.yml",
         _ZEPHYR + "modules/bar/zephyr/module.yaml",

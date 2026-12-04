@@ -1910,6 +1910,174 @@ class TestKconfigGenValues(unittest.TestCase):
         self.assertIn("#define BUILD_VERSION v4.4.2", khdr)
         self.assertNotIn("@", khdr)
 
+    def test_shields_env_kconfig_dts_overlays_and_conf_precedence(self):
+        board_dir = Path(self.test_dir) / "boards" / "vendor" / "custom_dk"
+        board_dir.mkdir(parents=True)
+        (board_dir / "custom_dk_soc_a_cm85.dts").write_text(
+            "/dts-v1/;\n/ { board_node {}; };\n"
+        )
+        (board_dir / "custom_dk_defconfig").write_text("CONFIG_BOARD_BASE=y\n")
+
+        # In-tree multi-shield directory (waveshare_dsi_lcd)
+        ws_dir = self.zephyr_base / "boards" / "shields" / "waveshare_dsi_lcd"
+        (ws_dir / "boards" / "waveshare_13_3inch_dsi_lcd").mkdir(parents=True)
+        (ws_dir / "shield.yml").write_text(
+            "shields:\n"
+            "  - name: waveshare_7inch_dsi_lcd_c\n"
+            "  - name: waveshare_13_3inch_dsi_lcd\n"
+        )
+        (ws_dir / "Kconfig.shield").write_text(
+            "config SHIELD_WAVESHARE_13_3INCH_DSI_LCD\n"
+            "\tdef_bool $(shields_list_contains,waveshare_13_3inch_dsi_lcd)\n"
+        )
+        (ws_dir / "waveshare_13_3inch_dsi_lcd.overlay").write_text(
+            "/ { ws_panel_node {}; };\n"
+        )
+        (
+            ws_dir
+            / "boards"
+            / "waveshare_13_3inch_dsi_lcd"
+            / "custom_dk_soc_a_cm85.overlay"
+        ).write_text("/ { ws_board_node {}; };\n")
+
+        # Out-of-tree shield directory (ext_m2_wifi_bt) with custom bindings + conf
+        oot_root = Path(self.test_dir) / "oot_board_root"
+        m2_dir = oot_root / "boards" / "shields" / "ext_m2_wifi_bt"
+        (m2_dir / "boards" / "ext_m2_wifi").mkdir(parents=True)
+        (m2_dir / "dts" / "bindings").mkdir(parents=True)
+        (m2_dir / "include").mkdir(parents=True)
+        (m2_dir / "include" / "m2_pins.h").write_text("#define M2_PIN 7\n")
+        (m2_dir / "shield.yml").write_text("shields:\n  - name: ext_m2_wifi\n")
+        (m2_dir / "Kconfig.shield").write_text(
+            "config SHIELD_EXT_M2_WIFI\n"
+            "\tdef_bool $(shields_list_contains,ext_m2_wifi)\n"
+        )
+        (m2_dir / "Kconfig.defconfig").write_text(
+            "if SHIELD_EXT_M2_WIFI\nconfig WIFI_EXT\n\tdefault y\nendif\n"
+        )
+        (m2_dir / "ext_m2_wifi.overlay").write_text(
+            '#include <m2_pins.h>\n/ { m2_node { pin = <M2_PIN>; }; };\n'
+        )
+        (m2_dir / "boards" / "ext_m2_wifi" / "custom_dk_soc_a_cm85.overlay").write_text(
+            "/ { m2_board_node {}; };\n"
+        )
+        m2_conf = m2_dir / "ext_m2_wifi.conf"
+        m2_board_conf = (
+            m2_dir / "boards" / "ext_m2_wifi" / "custom_dk_soc_a_cm85.conf"
+        )
+        m2_conf.write_text("CONFIG_WIFI=y\n")
+        m2_board_conf.write_text("CONFIG_BT=y\n")
+
+        app_dir = Path(self.test_dir) / "shield_app"
+        (app_dir / "boards").mkdir(parents=True)
+        app_prj = app_dir / "prj.conf"
+        app_board_conf = app_dir / "boards" / "custom_dk_soc_a_cm85.conf"
+        app_overlay = app_dir / "app.overlay"
+        app_prj.write_text("CONFIG_MAIN_STACK_SIZE=2048\n")
+        app_board_conf.write_text("CONFIG_MAIN_STACK_SIZE=4096\n")
+        app_overlay.write_text("/ { app_fallback_node {}; };\n")
+
+        (self.zephyr_base / "soc" / "nordic" / "nrf52" / "soc.yml").touch()
+        (self.zephyr_base / "dts" / "bindings").mkdir(parents=True, exist_ok=True)
+        kconfig_dts = Path(self.test_dir) / "Kconfig.dts"
+        kconfig_dts.write_text("# cached\n")
+
+        out_dir = Path(self.test_dir) / "out_shields"
+        args = MagicMock()
+        args.zephyr_base = str(self.zephyr_base)
+        args.board = "custom_dk/soc_a/cm85"
+        args.app_dir = str(app_dir)
+        args.sysbuild_app_dir = None
+        args.app_name = "shield_app"
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.oot_dts_roots = [str(oot_root), str(self.zephyr_base / "boards")]
+        args.dtc_overlays = []
+        args.shields = ["waveshare_13_3inch_dsi_lcd", "ext_m2_wifi"]
+        args.kconfig_dts_file = str(kconfig_dts)
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {"SHIELD": "stale_host"}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args,
+                str(self.zephyr_base),
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+            self.assertNotIn("SHIELD", os.environ)
+            self.assertEqual(
+                os.environ.get("SHIELD_AS_LIST"),
+                "waveshare_13_3inch_dsi_lcd;ext_m2_wifi",
+            )
+
+            kconfig_gen_values.generate_kconfig_aggregations(
+                str(self.zephyr_base),
+                args,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+            kshield_txt = (out_dir / "Kconfig.shield").read_text()
+            kdef_txt = (out_dir / "Kconfig.shield.defconfig").read_text()
+            self.assertIn(str((m2_dir / "Kconfig.shield").resolve()), kshield_txt)
+            self.assertNotIn("waveshare_dsi_lcd", kshield_txt)
+            self.assertIn(str((m2_dir / "Kconfig.defconfig").resolve()), kdef_txt)
+
+            confs = kconfig_gen_values.get_conf_files(
+                args, str(board_dir), tracker=tracker
+            )
+            self.assertEqual(
+                confs,
+                [
+                    str(board_dir / "custom_dk_defconfig"),
+                    str(app_prj),
+                    str(app_board_conf),
+                    str(m2_conf.resolve()),
+                    str(m2_board_conf.resolve()),
+                ],
+            )
+
+            with patch.dict(sys.modules):
+                for name in [
+                    n for n in sys.modules if n == "pcpp" or n.startswith("pcpp.")
+                ]:
+                    del sys.modules[name]
+                try:
+                    import pcpp.pcmd  # noqa: F401
+                except ImportError:
+                    self.skipTest("pcpp is not available")
+                merged_dts, dts_roots = kconfig_gen_values.preprocess_dts(
+                    args,
+                    str(self.zephyr_base),
+                    str(out_dir),
+                    str(board_dir),
+                    tracker=tracker,
+                )
+
+            merged = Path(merged_dts).read_text()
+            # Verify exact merge order: board -> waveshare -> waveshare/board -> m2 -> m2/board -> app.overlay
+            positions = [
+                merged.index("board_node"),
+                merged.index("ws_panel_node"),
+                merged.index("ws_board_node"),
+                merged.index("m2_node"),
+                merged.index("pin = <7>"),
+                merged.index("m2_board_node"),
+                merged.index("app_fallback_node"),
+            ]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn(m2_dir.resolve(), [p.resolve() for p in dts_roots])
+            # Custom shield bindings directory prevents reusing global Kconfig.dts
+            self.assertFalse(
+                kconfig_gen_values._can_reuse_kconfig_dts(
+                    args,
+                    str(self.zephyr_base),
+                    str(board_dir),
+                    extra_roots=dts_roots,
+                )
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

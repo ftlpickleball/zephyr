@@ -342,6 +342,8 @@ def sanitize_host_env(env=None):
                 "PATCHLEVEL",
                 "VERSION_TWEAK",
                 "EXTRAVERSION",
+                "SHIELD",
+                "SHIELD_AS_LIST",
             )
         ):
             del target[key]

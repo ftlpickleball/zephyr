@@ -39,7 +39,31 @@ def parse_args():
     parser.add_argument("--conf-fragments", nargs="+", default=[])
     parser.add_argument("--forced-conf-fragments", nargs="+", default=[])
     parser.add_argument("--dtc-overlays", nargs="+", default=[])
+    parser.add_argument("--shields", nargs="+", default=[])
     return parser.parse_args()
+
+
+def _list_attr(args, name):
+    raw = getattr(args, name, None)
+    return list(raw) if isinstance(raw, (list, tuple)) else []
+
+
+def _extract_shields(args):
+    raw = getattr(args, "shields", None)
+    if isinstance(raw, str):
+        tokens = re.split(r"[;,\s]+", raw.strip())
+    elif isinstance(raw, (list, tuple)):
+        tokens = []
+        for item in raw:
+            if isinstance(item, str):
+                tokens.extend(re.split(r"[;,\s]+", item.strip()))
+    else:
+        return []
+    result = []
+    for tok in tokens:
+        if tok and tok not in result:
+            result.append(tok)
+    return result
 
 def _detect_pre_dt_board_compiler(board_dir, board_qualifiers, tracker=None):
     """Inspects <board_dir>/pre_dt_board.cmake for TOOLCHAIN_VARIANT_COMPILER."""
@@ -286,6 +310,9 @@ def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None)
     os.environ["BOARD"] = board_name
     os.environ["BOARD_QUALIFIERS"] = board_qualifiers
     os.environ["BOARD_REVISION"] = board_revision
+    shields = _extract_shields(args)
+    if shields:
+        os.environ["SHIELD_AS_LIST"] = ";".join(shields)
     os.environ["ARCH"] = "*"
     os.environ["HWM_SCHEME"] = "v2"
     os.environ["KCONFIG_FUNCTIONS"] = "kconfigfunctions"
@@ -354,10 +381,29 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "soc", "Kconfig.soc"), soc_dirs, "SoC Kconfigs", tracker=tracker)
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "soc", "Kconfig.sysbuild"), soc_dirs, "SoC sysbuild Kconfigs", tracker=tracker)
 
+    oot_kconfig_shields, oot_kconfig_defconfigs = (
+        discovery_utils.discover_oot_shield_kconfigs(
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
+    )
+    shield_kconfig = os.path.join(output_dir, "Kconfig.shield")
     shield_defconfig = os.path.join(output_dir, "Kconfig.shield.defconfig")
     os.makedirs(os.path.dirname(shield_defconfig), exist_ok=True)
-    with open(shield_defconfig, "w") as f:
-        f.write("# Empty shield defconfig\n")
+    with open(shield_kconfig, "w", encoding="utf-8") as f:
+        if oot_kconfig_shields:
+            for ks in oot_kconfig_shields:
+                f.write(f'osource "{ks}"\n')
+        else:
+            f.write("# Empty shield Kconfig\n")
+    with open(shield_defconfig, "w", encoding="utf-8") as f:
+        if oot_kconfig_defconfigs:
+            for kd in oot_kconfig_defconfigs:
+                f.write(f'osource "{kd}"\n')
+        else:
+            f.write("# Empty shield defconfig\n")
 
     arch_dirs = []
     arch_root = os.path.join(zephyr_base, "arch")
@@ -432,6 +478,7 @@ def discover_overlays(
     tracker,
     sysbuild_app_dir=None,
     zephyr_base="",
+    resolved_shields=None,
 ):
     overlays = []
     eff_app_name = _resolve_effective_app_name(app_dir, app_name, zephyr_base)
@@ -446,6 +493,18 @@ def discover_overlays(
     for cand in board_rev_overlays:
         if cand not in overlays:
             overlays.append(cand)
+
+    # 1b. Shield overlays (applied after board/revision DTS, before app overlays)
+    if resolved_shields:
+        for cand in discovery_utils.get_shield_overlays(
+            resolved_shields,
+            board_name,
+            board_qualifiers,
+            board_revision,
+            tracker=tracker,
+        ):
+            if cand not in overlays:
+                overlays.append(cand)
 
     # 2. Board-level app-named overlay in board_dir (e.g., <board_dir>/mcuboot.overlay)
     board_app_overlay_found = False
@@ -527,7 +586,17 @@ def _make_include_recorder(cmd_preprocessor):
 
     return IncludeRecorder
 
-def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_base_dir=None):
+def preprocess_dts(
+    args,
+    zephyr_base,
+    output_dir,
+    board_dir,
+    *,
+    tracker,
+    rel_base_dir=None,
+    resolved_shields=None,
+    shield_dirs=None,
+):
     # Determine input DTS file
     board_name = os.environ["BOARD"]
     board_qualifiers = os.environ.get("BOARD_QUALIFIERS", "")
@@ -562,6 +631,14 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
     if not dts_file:
         raise RuntimeError(f"Could not find DTS file for board {args.board} in {board_dir}. Tried: {candidates}")
 
+    if resolved_shields is None or shield_dirs is None:
+        resolved_shields, shield_dirs = discovery_utils.resolve_shields(
+            _extract_shields(args),
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
     overlays = discover_overlays(
         args.app_dir,
         board_name,
@@ -572,8 +649,9 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
         tracker=tracker,
         sysbuild_app_dir=getattr(args, "sysbuild_app_dir", None),
         zephyr_base=zephyr_base,
+        resolved_shields=resolved_shields,
     )
-    for extra_overlay in getattr(args, "dtc_overlays", []):
+    for extra_overlay in _list_attr(args, "dtc_overlays"):
         tracker.add(extra_overlay)
         if os.path.exists(extra_overlay) and extra_overlay not in overlays:
             overlays.append(extra_overlay)
@@ -593,8 +671,9 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
 
     raw_roots = (
         [Path(args.app_dir), Path(board_dir)]
-        + [Path(r) for r in args.oot_dts_roots]
-        + [Path(m) for m in args.modules]
+        + [Path(sd) for sd in shield_dirs]
+        + [Path(r) for r in _list_attr(args, "oot_dts_roots")]
+        + [Path(m) for m in _list_attr(args, "modules")]
         + [Path(zephyr_base)]
     )
     dts_roots = []
@@ -1028,7 +1107,7 @@ def generate_dts_headers(
         cmd, env=_dts_subprocess_env(zephyr_base), cwd=output_dir, check=True
     )
 
-def get_conf_files(args, board_dir, *, tracker):
+def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
     board_name = os.environ["BOARD"]
     board_qualifiers = os.environ.get("BOARD_QUALIFIERS", "").lstrip("/")
     board_revision = os.environ.get("BOARD_REVISION", "")
@@ -1081,6 +1160,31 @@ def get_conf_files(args, board_dir, *, tracker):
         tracker.add(conf_path)
         if os.path.exists(conf_path) and conf_path not in conf_files:
             conf_files.append(conf_path)
+
+    # 5b. Shield conf fragments (<shield_dir>/<shield>.conf, boards/<cand>.conf, boards/<shield>/<cand>.conf)
+    shields = _extract_shields(args)
+    if shields or resolved_shields:
+        if resolved_shields is None:
+            zb_val = getattr(args, "zephyr_base", "")
+            zephyr_base_str = (
+                str(zb_val) if isinstance(zb_val, (str, os.PathLike)) else ""
+            )
+            resolved_shields, _ = discovery_utils.resolve_shields(
+                shields,
+                zephyr_base_str,
+                _list_attr(args, "oot_dts_roots"),
+                _list_attr(args, "modules"),
+                tracker=tracker,
+            )
+        for shield_conf in discovery_utils.get_shield_confs(
+            resolved_shields,
+            board_name,
+            board_qualifiers,
+            board_revision,
+            tracker=tracker,
+        ):
+            if shield_conf not in conf_files:
+                conf_files.append(shield_conf)
 
     # 6. Companion / bootloader conf fragments in parent <sysbuild_app_dir>/sysbuild/,
     # merged after <board_dir>/<app>.conf so app sysbuild fragments can override board defaults.
@@ -1331,12 +1435,16 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
     uses_mcuboot = image_type == "BOOTLOADER"
     for yml_cand in sysbuild_yml_candidates:
         if os.path.exists(yml_cand):
-            has_sysbuild_yml = True
             try:
                 import yaml
                 with open(yml_cand, "r", encoding="utf-8") as yf:
                     ydata = yaml.safe_load(yf)
-                if isinstance(ydata, dict) and isinstance(ydata.get("helpers"), dict):
+                if (
+                    isinstance(ydata, dict)
+                    and isinstance(ydata.get("helpers"), dict)
+                    and ydata["helpers"]
+                ):
+                    has_sysbuild_yml = True
                     for h_name, h_cfg in ydata["helpers"].items():
                         h_target = h_cfg.get("target", "") if isinstance(h_cfg, dict) else ""
                         if "mcuboot" in str(h_name).lower() or "mcuboot" in str(h_target).lower():
@@ -1669,7 +1777,7 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
             f.write('    actual = ":zc_target_platform_%s",\n' % variant)
             f.write(')\n\n')
 
-def _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
+def _can_reuse_kconfig_dts(args, zephyr_base, board_dir, extra_roots=()):
     kconfig_dts_file = getattr(args, "kconfig_dts_file", None)
     if not (
         isinstance(kconfig_dts_file, (str, os.PathLike))
@@ -1679,15 +1787,15 @@ def _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
     shared_bindings = set()
     for root in (
         [zephyr_base]
-        + list(getattr(args, "modules", None) or [])
-        + list(getattr(args, "oot_dts_roots", None) or [])
+        + _list_attr(args, "modules")
+        + _list_attr(args, "oot_dts_roots")
     ):
         for rel in ("zephyr/dts/bindings", "dts/bindings"):
             bdir = Path(root) / rel
             if bdir.exists():
                 shared_bindings.add(bdir.resolve())
                 break
-    for extra_root in (getattr(args, "app_dir", None), board_dir):
+    for extra_root in (getattr(args, "app_dir", None), board_dir, *extra_roots):
         if not isinstance(extra_root, (str, os.PathLike)) or not extra_root:
             continue
         for rel in ("zephyr/dts/bindings", "dts/bindings"):
@@ -1829,8 +1937,22 @@ def main():
         for frag in args.conf_fragments:
             tracker.add(frag)
 
+        resolved_shields, shield_dirs = discovery_utils.resolve_shields(
+            _extract_shields(args),
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
         merged_dts_path, dts_roots = preprocess_dts(
-            args, zephyr_base, tmp_dir, board_dir, tracker=tracker, rel_base_dir=output_dir
+            args,
+            zephyr_base,
+            tmp_dir,
+            board_dir,
+            tracker=tracker,
+            rel_base_dir=output_dir,
+            resolved_shields=resolved_shields,
+            shield_dirs=shield_dirs,
         )
         edt = generate_edt_pickle(
             zephyr_base,
@@ -1846,7 +1968,9 @@ def main():
             tracker=tracker,
             edt=edt,
         )
-        if _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
+        if _can_reuse_kconfig_dts(
+            args, zephyr_base, board_dir, extra_roots=dts_roots
+        ):
             tracker.add(
                 os.path.join(
                     zephyr_base,
@@ -1866,7 +1990,9 @@ def main():
                 tracker=tracker,
             )
 
-        conf_files = get_conf_files(args, board_dir, tracker=tracker)
+        conf_files = get_conf_files(
+            args, board_dir, tracker=tracker, resolved_shields=resolved_shields
+        )
         seen_real_confs = {os.path.realpath(c) for c in conf_files}
         for frag in args.conf_fragments:
             real_frag = os.path.realpath(frag)

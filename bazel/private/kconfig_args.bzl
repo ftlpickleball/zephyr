@@ -59,6 +59,7 @@ def get_kconfig_args(
         conf_fragments = [],
         forced_conf_fragments = [],
         dtc_overlays = [],
+        shields = [],
         toolchain_variant = None):
     args = [
         str(script),
@@ -114,6 +115,10 @@ def get_kconfig_args(
     if dtc_overlays:
         args.append("--dtc-overlays")
         args.extend(dtc_overlays)
+
+    if shields:
+        args.append("--shields")
+        args.extend(shields)
 
     if toolchain_variant:
         args.extend(["--toolchain-variant", toolchain_variant])

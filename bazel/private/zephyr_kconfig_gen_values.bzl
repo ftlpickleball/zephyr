@@ -22,6 +22,8 @@ _ZC_ZEPHYR_DEP_SUFFIXES = (
     ".py",
     "/board.yml",
     "/board.yaml",
+    "/shield.yml",
+    "/shield.yaml",
     "/soc.yml",
     "/soc.yaml",
     "/archs.yml",
@@ -155,6 +157,7 @@ def _gen_zephyr_config_impl(rctx):
         conf_fragments = resolved_conf_fragments,
         forced_conf_fragments = resolved_forced_conf_fragments,
         dtc_overlays = resolved_dtc_overlays,
+        shields = rctx.attr.shields,
         toolchain_variant = rctx.attr.toolchain_variant,
     )
 
@@ -221,6 +224,7 @@ gen_zephyr_config = repository_rule(
         "parent_platform": attr.label(mandatory = True),
         "conf_fragments": attr.string_list(),
         "dtc_overlays": attr.string_list(),
+        "shields": attr.string_list(),
         "extra_kconfig": attr.string(),
         "toolchain_variant": attr.string(default = ""),
         "_context": attr.label(default = "@zephyr_state//:context.json"),

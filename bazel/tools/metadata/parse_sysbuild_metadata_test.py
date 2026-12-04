@@ -327,6 +327,48 @@ helpers:
             "board_1_0_soc",
         )
 
+    def test_parse_shields_global_board_and_helper(self):
+        single_app = os.path.join(self.test_dir, "single_shield_app")
+        os.makedirs(os.path.join(single_app, "boards"))
+        with open(
+            os.path.join(single_app, "sysbuild.yml"), "w", encoding="utf-8"
+        ) as f:
+            f.write("shields:\n  - waveshare_13_3inch_dsi_lcd\n")
+        with open(
+            os.path.join(
+                single_app, "boards", "custom_dk_soc_a_cm85.sysbuild.yml"
+            ),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            f.write("shields:\n  - ext_m2_wifi\n")
+
+        multi_app = os.path.join(self.test_dir, "multi_shield_app")
+        os.makedirs(multi_app)
+        with open(
+            os.path.join(multi_app, "sysbuild.yml"), "w", encoding="utf-8"
+        ) as f:
+            f.write(
+                "helpers:\n"
+                "  companion:\n"
+                '    target: "//apps/companion:companion"\n'
+                "    shields:\n"
+                "      - ext_m2_wifi\n"
+            )
+
+        output = self.run_parser({
+            "//apps/single": single_app,
+            "//apps/multi": multi_app,
+        })
+        single_raw = output["raw_metadata"]["//apps/single"]
+        self.assertEqual(single_raw["shields"], ["waveshare_13_3inch_dsi_lcd"])
+        self.assertEqual(
+            single_raw["board_shields"]["custom_dk_soc_a_cm85"], ["ext_m2_wifi"]
+        )
+        self.assertEqual(len(output["custom_repos"]), 1)
+        self.assertEqual(output["custom_repos"][0]["helper_name"], "companion")
+        self.assertEqual(output["custom_repos"][0]["shields"], ["ext_m2_wifi"])
+
 
 class TestParseSysbuildMetadataDeps(unittest.TestCase):
     """Tests for --deps-out / --dirs-out."""

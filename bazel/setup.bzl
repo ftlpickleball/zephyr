@@ -399,6 +399,7 @@ def _zephyr_setup_core_impl(mctx):
     boards_dir_labels = []
     modules_labels = []
     manual_boards = []
+    global_shields = []
     pin_labels = []
 
     zephyr_ws = Label("//:BUILD.bazel").workspace_name
@@ -413,6 +414,9 @@ def _zephyr_setup_core_impl(mctx):
             boards_dir_labels.extend(tag.boards_dirs)
             modules_labels.extend(tag.modules)
             manual_boards.extend(tag.manual_boards)
+            for sh in tag.shields:
+                if sh not in global_shields:
+                    global_shields.append(sh)
 
     for l in modules_labels + boards_dir_labels + apps_dir_labels + pin_labels:
         repo_root(tracker, l)
@@ -882,6 +886,7 @@ def _zephyr_setup_core_impl(mctx):
         "oot_dts_roots": [str(l) for l in boards_dir_labels],
         "package_to_boards": package_to_boards,
         "manual_boards": manual_boards,
+        "shields": global_shields,
         "board_toolchains": board_toolchains,
         "surviving_combinations": surviving_combinations,
         "sysbuild_metadata": sysbuild_metadata,
@@ -1026,6 +1031,7 @@ def _zephyr_setup_apps_impl(mctx):
     repo_name_to_canonical = {}
     board_id_to_safe = {b: sanitize_board_id(b) for b in board_index.keys()}
     board_toolchains = state.get("board_toolchains", {})
+    global_shields = state.get("shields", [])
     board_overlay_keys_cache = {}
     surviving_combinations = state["surviving_combinations"]
     for app_pkg, boards in surviving_combinations.items():
@@ -1043,6 +1049,7 @@ def _zephyr_setup_apps_impl(mctx):
             raw_meta = state.get("sysbuild_metadata", {}).get("raw_metadata", {}).get(app_pkg, {})
             safe_b = board_id_to_safe[board_id]
             board_overlays_map = raw_meta.get("board_overlays", {})
+            board_shields_map = raw_meta.get("board_shields", {})
             dtc_overlays = list(raw_meta.get("overlays", []))
             if board_id not in board_overlay_keys_cache:
                 board_name, qualifiers, board_rev = _parse_board_id(board_id)
@@ -1062,6 +1069,18 @@ def _zephyr_setup_apps_impl(mctx):
             else:
                 resolved_app_label = "//" + app_pkg if not app_pkg.startswith("//") else app_pkg
 
+            is_bootloader_pkg = (
+                "mcuboot" in app_dir_label.lower() and app_pkg.endswith("boot/zephyr")
+            )
+            shields = [] if is_bootloader_pkg else list(global_shields)
+            for sh in raw_meta.get("shields", []):
+                if sh not in shields:
+                    shields.append(sh)
+            for k in overlay_keys:
+                for sh in board_shields_map.get(k, []):
+                    if sh not in shields:
+                        shields.append(sh)
+
             gen_zephyr_config(
                 name = repo_name,
                 app_label = resolved_app_label,
@@ -1071,6 +1090,7 @@ def _zephyr_setup_apps_impl(mctx):
                 parent_platform = parent_platform,
                 extra_kconfig = main_fragment,
                 dtc_overlays = dtc_overlays,
+                shields = shields,
                 toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
             )
             all_repo_names.append(repo_name)
@@ -1095,6 +1115,7 @@ def _zephyr_setup_apps_impl(mctx):
             parent_platform = parent_platform,
             conf_fragments = repo["conf_fragments"],
             dtc_overlays = repo.get("dtc_overlays", []),
+            shields = repo.get("shields", []),
             extra_kconfig = repo.get("extra_kconfig", ""),
             toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
         )
@@ -1109,6 +1130,7 @@ _env = tag_class(
         "boards_dirs": attr.label_list(),
         "modules": attr.label_list(),
         "manual_boards": attr.string_list(),
+        "shields": attr.string_list(),
         "pin_files": attr.label_list(
             doc = "Extra files in the main workspace that pin the content of fetched " +
                   "repositories (e.g. lock files read by other module extensions). Files " +

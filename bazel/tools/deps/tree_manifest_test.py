@@ -218,6 +218,17 @@ zephyr_setup.env(modules = ["//zephyr:module.yml"])
         info = tree_manifest.zephyr_setup_dirs(self.ws)
         self.assertEqual(info["dirs"], ["apps", "boards", "modules", "zephyr"])
 
+    def test_boards_dir_includes_direct_shields_subdir(self):
+        self._write_module(
+            """
+zephyr_setup = use_extension("@zephyr//bazel:setup.bzl", "zephyr_setup")
+zephyr_setup.env(boards_dirs = ["//boards", "//vendor/boards"])
+"""
+        )
+        info = tree_manifest.zephyr_setup_dirs(self.ws)
+        self.assertIn("boards/shields", info["dirs"])
+        self.assertIn("vendor/boards/shields", info["dirs"])
+
     def test_non_literal_labels_warn(self):
         self._write_module(
             """

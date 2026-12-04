@@ -910,6 +910,42 @@ revision:
         for arch, (_, content) in observed_arch_kconfigs.items():
             self.assertIn(f"arch/{arch}/Kconfig", content)
 
+    @patch("kconfig_utils.generate_kconfig_dts")
+    def test_shield_bindings_and_metadata_tracked(self, mock_gen_dts):
+        mock_gen_dts.return_value = []
+        in_tree_shield = self.zephyr_base / "boards" / "shields" / "no_bindings_shield"
+        in_tree_shield.mkdir(parents=True, exist_ok=True)
+        in_tree_yml = in_tree_shield / "shield.yml"
+        in_tree_yml.write_text("shield:\n  name: no_bindings_shield\n")
+
+        oot_root = Path(self.test_dir) / "oot_root"
+        oot_shield = oot_root / "boards" / "shields" / "with_bindings_shield"
+        (oot_shield / "dts" / "bindings").mkdir(parents=True)
+        oot_yml = oot_shield / "shield.yml"
+        oot_yml.write_text("shield:\n  name: with_bindings_shield\n")
+
+        tmp_dir = Path(self.test_dir) / "scaffolding_tmp"
+        tmp_dir.mkdir()
+        tracker = kconfig_utils.InputRecorder()
+        kconfig_gen_symbols.generate_kconfig_scaffolding(
+            str(tmp_dir),
+            str(self.zephyr_base),
+            [],
+            [],
+            [],
+            [str(oot_root)],
+            tracker=tracker,
+        )
+        self.assertIn(os.path.realpath(str(in_tree_yml)), tracker.files)
+        self.assertIn(
+            os.path.realpath(str(in_tree_shield / "dts" / "bindings")),
+            tracker.files,
+        )
+        self.assertIn(os.path.realpath(str(oot_yml)), tracker.files)
+        dts_roots_passed = mock_gen_dts.call_args.args[2]
+        self.assertIn(Path(oot_shield), dts_roots_passed)
+        self.assertNotIn(Path(in_tree_shield), dts_roots_passed)
+
 
 if __name__ == "__main__":
     unittest.main()

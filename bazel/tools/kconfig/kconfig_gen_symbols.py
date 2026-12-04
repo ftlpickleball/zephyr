@@ -344,10 +344,29 @@ def generate_kconfig_scaffolding(
     kconfig_modules = os.path.join(tmp_dir, "Kconfig.modules")
     kconfig_utils.generate_kconfig_modules(zephyr_base, modules, kconfig_modules, tracker=tracker)
 
+    shield_dts_roots = []
+    for container in discovery_utils.get_shield_container_dirs(
+        zephyr_base,
+        oot_dts_roots,
+        modules,
+        include_zephyr_base=True,
+        tracker=tracker,
+    ):
+        discovered_shields, _, _ = discovery_utils.discover_shields_in_dir(
+            container, tracker=tracker
+        )
+        for s_dir in dict.fromkeys(discovered_shields.values()):
+            bindings_dir = os.path.join(s_dir, "dts", "bindings")
+            if os.path.isdir(bindings_dir):
+                shield_dts_roots.append(Path(s_dir))
+            elif tracker is not None:
+                tracker.add(bindings_dir)
+
     dts_roots = (
         [Path(zephyr_base)]
         + [Path(m) for m in modules]
         + [Path(r) for r in oot_dts_roots]
+        + shield_dts_roots
     )
     kconfig_dts = os.path.join(tmp_dir, "Kconfig.dts")
     binding_files = kconfig_utils.generate_kconfig_dts(
@@ -361,11 +380,27 @@ def generate_kconfig_scaffolding(
         "Kconfig.defconfig",
         "Kconfig.board",
         "Kconfig.sysbuild.modules",
-        "Kconfig.shield",
-        "Kconfig.shield.defconfig",
     ]:
         with open(os.path.join(tmp_dir, f_name), "w") as f:
             f.write("# Dummy\n")
+
+    oot_kconfig_shields, oot_kconfig_defconfigs = (
+        discovery_utils.discover_oot_shield_kconfigs(
+            zephyr_base, oot_dts_roots, modules, tracker=tracker
+        )
+    )
+    with open(os.path.join(tmp_dir, "Kconfig.shield"), "w") as f:
+        if oot_kconfig_shields:
+            for ks in oot_kconfig_shields:
+                f.write(f'osource "{ks}"\n')
+        else:
+            f.write("# Empty shield Kconfig\n")
+    with open(os.path.join(tmp_dir, "Kconfig.shield.defconfig"), "w") as f:
+        if oot_kconfig_defconfigs:
+            for kd in oot_kconfig_defconfigs:
+                f.write(f'osource "{kd}"\n')
+        else:
+            f.write("# Empty shield defconfig\n")
 
     return binding_files
 
@@ -972,7 +1007,7 @@ def main():
         # 4. Fallback: Scan files for dynamic symbols and BUILD/.bzl references
         scan_files_for_dynamic_symbols(
             zephyr_base,
-            args.board_dirs,
+            list(args.board_dirs) + list(args.oot_dts_roots),
             args.modules,
             symbols,
             symbol_settings,
