@@ -1258,6 +1258,366 @@ def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
     return conf_files
 
 
+def _align_up(num, align):
+    if align <= 1:
+        return num
+    return ((num + align - 1) // align) * align
+
+
+def _get_nvm_partition_geometry(part_node):
+    """Returns (partition_size, erase_block_size, write_block_size) for an EDT partition node."""
+    regs = getattr(part_node, "regs", None) or ()
+    part_size = int(regs[0].size) if regs and getattr(regs[0], "size", None) is not None else None
+
+    nvm_dev = None
+    cur = getattr(part_node, "parent", None)
+    while cur is not None:
+        compats = getattr(cur, "compats", None) or ()
+        if "soc-nv-flash" in compats:
+            nvm_dev = cur
+            break
+        if "fixed-partitions" in compats:
+            nvm_dev = getattr(cur, "parent", None)
+            break
+        cur = getattr(cur, "parent", None)
+
+    erase_size = None
+    write_size = None
+    if nvm_dev is not None:
+        props = getattr(nvm_dev, "props", None) or {}
+        erase_prop = props.get("erase-block-size")
+        if erase_prop is not None and getattr(erase_prop, "val", None) is not None:
+            erase_size = int(erase_prop.val)
+        write_prop = props.get("write-block-size")
+        if write_prop is not None and getattr(write_prop, "val", None) is not None:
+            write_size = int(write_prop.val)
+
+    return part_size, erase_size, write_size
+
+
+def _compute_mcuboot_min_sectors(edt, single_slot=False):
+    """Computes MIN_SECTOR_COUNT matching boot/zephyr/CMakeLists.txt."""
+    if edt is None:
+        return None
+    label2node = getattr(edt, "label2node", None) or {}
+    slot0 = label2node.get("slot0_partition")
+    if slot0 is None:
+        return None
+    slot0_size, erase0, _ = _get_nvm_partition_geometry(slot0)
+    min_sectors = 0
+    if slot0_size and erase0 and erase0 > 0:
+        min_sectors = slot0_size // erase0
+    if not single_slot:
+        slot1 = label2node.get("slot1_partition")
+        if slot1 is not None:
+            slot1_size, erase1, _ = _get_nvm_partition_geometry(slot1)
+            if slot1_size and erase1 and erase1 > 0:
+                min_sectors = max(min_sectors, slot1_size // erase1)
+    return min_sectors if min_sectors > 0 else None
+
+
+def _resolve_sysbuild_yml_path(sb_app_dir, raw_path):
+    """Resolves a conf/overlay path from sysbuild.yml relative to sb_app_dir or workspace root."""
+    if not isinstance(raw_path, str):
+        return None
+    s = raw_path.strip()
+    if not s:
+        return None
+    if s.startswith("//"):
+        rel = s[2:].lstrip(":").replace(":", "/")
+        cur = os.path.abspath(str(sb_app_dir))
+        while True:
+            if any(
+                os.path.isfile(os.path.join(cur, marker))
+                for marker in ("MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE")
+            ):
+                return os.path.join(cur, rel)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return os.path.join(os.path.abspath(str(sb_app_dir)), rel)
+    if os.path.isabs(s):
+        return s
+    return os.path.join(os.path.abspath(str(sb_app_dir)), s.lstrip(":"))
+
+
+def _read_mcuboot_conf_overrides(
+    board_dir,
+    sb_app_dir,
+    board_name,
+    board_qualifiers,
+    board_revision,
+    *,
+    modules=(),
+    extra_conf_files=(),
+    sysbuild_conf_path=None,
+    mcuboot_helper_names=("mcuboot",),
+    tracker,
+):
+    """Reads MCUboot sector/trailer overrides from module, board, and sysbuild conf files."""
+    cands = []
+    mcuboot_boot_zephyr = None
+    for mod in modules or ():
+        cand_bz = os.path.join(str(mod), "boot", "zephyr")
+        cand_prj = os.path.join(cand_bz, "prj.conf")
+        tracker.add(cand_prj)
+        if os.path.isfile(cand_prj):
+            mcuboot_boot_zephyr = cand_bz
+            break
+
+    sb_img_prj = None
+    if sb_app_dir:
+        sb_dir = os.path.join(str(sb_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, "mcuboot")
+        cand_sb_prj = os.path.join(sb_img_dir, "prj.conf")
+        tracker.add(cand_sb_prj)
+        if os.path.isfile(cand_sb_prj):
+            sb_img_prj = cand_sb_prj
+
+    if sb_img_prj:
+        cands.append(sb_img_prj)
+    elif mcuboot_boot_zephyr:
+        cands.append(os.path.join(mcuboot_boot_zephyr, "prj.conf"))
+
+    if board_dir:
+        cands.append(os.path.join(board_dir, "mcuboot.conf"))
+
+    if sb_img_prj:
+        if board_name:
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cands.append(os.path.join(os.path.dirname(sb_img_prj), "boards", cand_file))
+    elif mcuboot_boot_zephyr and board_name:
+        for cand_file in discovery_utils.get_app_board_override_candidates(
+            board_name, board_qualifiers, board_revision, "conf"
+        ):
+            cands.append(os.path.join(mcuboot_boot_zephyr, "boards", cand_file))
+
+    if sb_app_dir:
+        sb_dir = os.path.join(str(sb_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, "mcuboot")
+        if not sb_img_prj and board_name:
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        cands.append(os.path.join(sb_dir, "mcuboot.conf"))
+        if board_revision:
+            cands.append(os.path.join(sb_dir, f"mcuboot_{board_revision}.conf"))
+
+    for extra_cf in extra_conf_files or ():
+        if extra_cf and extra_cf not in cands:
+            cands.append(extra_cf)
+
+    state = {
+        "max_sectors_auto": True,
+        "max_img_sectors": None,
+        "swap_save_enctlv": False,
+        "rsa_len": 2048,
+    }
+
+    def _apply_conf_line(line):
+        if not line:
+            return
+        if re.match(r"^#\s*CONFIG_BOOT_MAX_IMG_SECTORS_AUTO\s+is\s+not\s+set\b", line):
+            state["max_sectors_auto"] = False
+            return
+        if re.match(r"^#\s*CONFIG_BOOT_SWAP_SAVE_ENCTLV\s+is\s+not\s+set\b", line):
+            state["swap_save_enctlv"] = False
+            return
+        if line.startswith("#") or "=" not in line:
+            return
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        val = raw_val.split("#", 1)[0].strip()
+        if key == "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO":
+            state["max_sectors_auto"] = (val == "y")
+        elif key == "CONFIG_BOOT_MAX_IMG_SECTORS":
+            try:
+                state["max_img_sectors"] = int(val, 0)
+            except ValueError:
+                pass
+        elif key == "CONFIG_BOOT_SWAP_SAVE_ENCTLV":
+            state["swap_save_enctlv"] = (val == "y")
+        elif key == "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN":
+            try:
+                state["rsa_len"] = int(val, 0)
+            except ValueError:
+                pass
+
+    for path in cands:
+        tracker.add(path)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                _apply_conf_line(raw.strip())
+
+    if sysbuild_conf_path:
+        tracker.add(sysbuild_conf_path)
+        if os.path.isfile(sysbuild_conf_path):
+            domains = set(mcuboot_helper_names or ("mcuboot",))
+            domains.add("mcuboot")
+            with open(sysbuild_conf_path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    m_unset = re.match(
+                        r"^#\s*([a-zA-Z0-9_]+)_(CONFIG_[a-zA-Z0-9_]+)\s+is\s+not\s+set\b",
+                        line,
+                    )
+                    if m_unset and m_unset.group(1) in domains:
+                        _apply_conf_line(f"# {m_unset.group(2)} is not set")
+                        continue
+                    m_set = re.match(
+                        r"^([a-zA-Z0-9_]+)_(CONFIG_[a-zA-Z0-9_]+)=(.*)$", line
+                    )
+                    if m_set and m_set.group(1) in domains:
+                        _apply_conf_line(f"{m_set.group(2)}={m_set.group(3)}")
+
+    return (
+        state["max_sectors_auto"],
+        state["max_img_sectors"],
+        state["swap_save_enctlv"],
+        state["rsa_len"],
+    )
+
+
+def compute_mcuboot_footer_sizes(
+    sb_kconf,
+    edt,
+    *,
+    max_sectors_auto=True,
+    max_img_sectors=None,
+    swap_save_enctlv=False,
+    rsa_len=2048,
+):
+    """Computes (ROM_END_OFFSET, MCUBOOT_UPDATE_FOOTER_SIZE) matching MCUboot sysbuild CMake."""
+    if edt is None:
+        return None
+    label2node = getattr(edt, "label2node", None) or {}
+    slot0 = label2node.get("slot0_partition")
+    if slot0 is None:
+        return None
+
+    def sb_bool(name):
+        sym = sb_kconf.syms.get(name)
+        return sym is not None and sym.str_value == "y"
+
+    if not sb_bool("BOOTLOADER_MCUBOOT"):
+        return None
+
+    is_single = sb_bool("MCUBOOT_MODE_SINGLE_APP")
+    is_single_ram = sb_bool("MCUBOOT_MODE_SINGLE_APP_RAM_LOAD")
+    is_fw_updater = sb_bool("MCUBOOT_MODE_FIRMWARE_UPDATER")
+    is_swap_scratch = sb_bool("MCUBOOT_MODE_SWAP_SCRATCH")
+    is_swap_move = sb_bool("MCUBOOT_MODE_SWAP_USING_MOVE") or sb_bool(
+        "MCUBOOT_MODE_SWAP_WITHOUT_SCRATCH"
+    )
+    is_swap_offset = sb_bool("MCUBOOT_MODE_SWAP_USING_OFFSET")
+    is_upgrade_only = sb_bool("MCUBOOT_MODE_OVERWRITE_ONLY")
+    is_direct_xip = sb_bool("MCUBOOT_MODE_DIRECT_XIP") or sb_bool(
+        "MCUBOOT_MODE_DIRECT_XIP_WITH_REVERT"
+    )
+    is_ram_load = sb_bool("MCUBOOT_MODE_RAM_LOAD") or sb_bool(
+        "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT"
+    )
+
+    if is_single_ram or not any((
+        is_single,
+        is_fw_updater,
+        is_swap_scratch,
+        is_swap_move,
+        is_swap_offset,
+        is_upgrade_only,
+        is_direct_xip,
+        is_ram_load,
+    )):
+        return (0, 0)
+
+    _, erase0, write0 = _get_nvm_partition_geometry(slot0)
+    erase1 = None
+    write1 = None
+    if not is_single:
+        slot1 = label2node.get("slot1_partition")
+        if slot1 is not None:
+            _, erase1, write1 = _get_nvm_partition_geometry(slot1)
+
+    defined_erases = [x for x in (erase0, erase1) if x is not None and x > 0]
+    erase_size = max(defined_erases) if defined_erases else 1
+    defined_writes = [x for x in (write0, write1) if x is not None and x > 0]
+    write_size = max(defined_writes) if defined_writes else 8
+    max_align_size = max(8, write_size)
+
+    boot_magic_size = _align_up(16, write_size)
+    if sb_bool("BOOT_SIGNATURE_TYPE_RSA"):
+        boot_tlv_estimate = 464 if rsa_len == 3072 else 336
+    elif sb_bool("BOOT_SIGNATURE_TYPE_ECDSA_P256"):
+        boot_tlv_estimate = 150
+    elif sb_bool("BOOT_SIGNATURE_TYPE_ED25519"):
+        boot_tlv_estimate = 144
+    else:
+        boot_tlv_estimate = 40
+
+    key_size = 0
+    if sb_bool("BOOT_ENCRYPTION"):
+        boot_enc_key_size = 16
+        if swap_save_enctlv and not is_single:
+            if sb_bool("BOOT_SIGNATURE_TYPE_RSA"):
+                key_size = 256
+            elif sb_bool("BOOT_SIGNATURE_TYPE_ECDSA_P256"):
+                key_size = 65 + 32 + boot_enc_key_size
+            elif sb_bool("BOOT_SIGNATURE_TYPE_ED25519"):
+                key_size = 32 + 32 + boot_enc_key_size
+            else:
+                key_size = boot_enc_key_size
+        else:
+            key_size = boot_enc_key_size
+        key_size = _align_up(key_size, max_align_size) * 2
+
+    boot_swap_data_size = 0 if (is_single or is_fw_updater) else max_align_size * 4
+
+    slot_min_sectors = _compute_mcuboot_min_sectors(edt, single_slot=is_single) or 0
+    if max_sectors_auto and slot_min_sectors > 0:
+        sectors = slot_min_sectors
+    elif not max_sectors_auto and max_img_sectors:
+        sectors = max_img_sectors
+    else:
+        sectors = 128
+
+    if is_swap_scratch or is_swap_move:
+        boot_status_data_size = sectors * (3 * write_size)
+    elif is_swap_offset:
+        boot_status_data_size = sectors * (2 * write_size)
+    else:
+        boot_status_data_size = 0
+
+    trailer_size = (
+        key_size + boot_magic_size + boot_swap_data_size + boot_status_data_size
+    )
+    if is_swap_move or is_swap_offset:
+        trailer_size = _align_up(trailer_size, erase_size)
+
+    required_size = trailer_size + boot_tlv_estimate
+    if is_single or is_fw_updater:
+        required_upgrade_size = 0
+    else:
+        required_upgrade_size = (
+            boot_magic_size + boot_swap_data_size + boot_status_data_size
+        )
+        if is_swap_move or is_swap_offset:
+            required_upgrade_size = _align_up(required_upgrade_size, erase_size)
+
+    if is_swap_move:
+        required_size += erase_size
+        required_upgrade_size += erase_size
+
+    return (required_size, required_upgrade_size)
+
+
 def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
     """Translates resolved SB_CONFIG_* symbols to domain CONFIG_* lines.
 
@@ -1421,7 +1781,16 @@ def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
     return lines
 
 
-def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *, tracker):
+def generate_sysbuild_forced_config(
+    zephyr_base,
+    args,
+    output_dir,
+    board_dir,
+    *,
+    tracker,
+    edt=None,
+    mcuboot_footer_out=None,
+):
     """Evaluates share/sysbuild/Kconfig and writes .config.sysbuild if applicable."""
     sysbuild_kconfig = os.path.join(zephyr_base, "share", "sysbuild", "Kconfig")
     tracker.add(sysbuild_kconfig)
@@ -1480,6 +1849,7 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
 
     has_sysbuild_yml = False
     uses_mcuboot = image_type == "BOOTLOADER"
+    merged_helpers = {}
     for yml_cand in sysbuild_yml_candidates:
         if os.path.exists(yml_cand):
             try:
@@ -1493,11 +1863,22 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
                 ):
                     has_sysbuild_yml = True
                     for h_name, h_cfg in ydata["helpers"].items():
-                        h_target = h_cfg.get("target", "") if isinstance(h_cfg, dict) else ""
-                        if "mcuboot" in str(h_name).lower() or "mcuboot" in str(h_target).lower():
-                            uses_mcuboot = True
+                        merged_helpers[h_name] = h_cfg
             except Exception:
                 pass
+
+    mcuboot_helper_names = []
+    mcuboot_extra_confs = []
+    for h_name, h_cfg in merged_helpers.items():
+        h_target = h_cfg.get("target", "") if isinstance(h_cfg, dict) else ""
+        if "mcuboot" in str(h_name).lower() or "mcuboot" in str(h_target).lower():
+            uses_mcuboot = True
+            mcuboot_helper_names.append(str(h_name))
+            if isinstance(h_cfg, dict) and isinstance(h_cfg.get("conf_fragments"), list):
+                for cf in h_cfg["conf_fragments"]:
+                    resolved_cf = _resolve_sysbuild_yml_path(sb_app_dir, cf)
+                    if resolved_cf and resolved_cf not in mcuboot_extra_confs:
+                        mcuboot_extra_confs.append(resolved_cf)
 
     raw_forced_fragments = getattr(args, "forced_conf_fragments", None)
     has_forced_fragments = (
@@ -1560,6 +1941,39 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
             os.environ["APPLICATION_SOURCE_DIR"] = prev_app_src_dir
 
     lines = translate_sysbuild_kconfig_to_domain(sb_kconf, image_type)
+    if image_type == "MAIN" and edt is not None and _is_enabled(sb_kconf, "BOOTLOADER_MCUBOOT"):
+        max_sectors_auto, max_img_sectors, swap_save_enctlv, rsa_len = (
+            _read_mcuboot_conf_overrides(
+                board_dir,
+                sb_app_dir,
+                board_name,
+                board_qualifiers,
+                board_revision,
+                modules=_list_attr(args, "modules"),
+                extra_conf_files=mcuboot_extra_confs,
+                sysbuild_conf_path=app_sysbuild_conf,
+                mcuboot_helper_names=mcuboot_helper_names or ("mcuboot",),
+                tracker=tracker,
+            )
+        )
+        footer_sizes = compute_mcuboot_footer_sizes(
+            sb_kconf,
+            edt,
+            max_sectors_auto=max_sectors_auto,
+            max_img_sectors=max_img_sectors,
+            swap_save_enctlv=swap_save_enctlv,
+            rsa_len=rsa_len,
+        )
+        if footer_sizes is not None:
+            rom_end_offset, update_footer_size = footer_sizes
+            if isinstance(mcuboot_footer_out, dict):
+                mcuboot_footer_out["rom_end_offset"] = rom_end_offset
+                mcuboot_footer_out["update_footer_size"] = update_footer_size
+            else:
+                lines.append(f"CONFIG_ROM_END_OFFSET=0x{rom_end_offset:x}")
+                lines.append(
+                    f"CONFIG_MCUBOOT_UPDATE_FOOTER_SIZE=0x{update_footer_size:x}"
+                )
     if not lines:
         return None
 
@@ -1864,6 +2278,7 @@ def run_kconfig_in_process(
     tracker,
     edt=None,
     forced_input_configs=False,
+    conditional_hex_overrides=None,
 ):
     """Evaluates Kconfig in-process in a single pass with validation checks."""
     kconfig_dir = os.path.abspath(os.path.join(zephyr_base, "scripts", "kconfig"))
@@ -1913,6 +2328,12 @@ def run_kconfig_in_process(
             for config in conf_files[1:]:
                 kconf.load_config(config, replace=False)
 
+        if conditional_hex_overrides:
+            for sym_name, int_val in conditional_hex_overrides.items():
+                sym = kconf.syms.get(sym_name)
+                if sym is not None and sym.visibility > 0:
+                    sym.set_value(f"0x{int_val:x}")
+
         kconfig.check_no_promptless_assign(kconf)
         kconfig.check_assigned_sym_values(kconf)
         kconfig.check_assigned_choice_values(kconf)
@@ -1951,6 +2372,47 @@ def run_kconfig_in_process(
     finally:
         kconfigfunctions.edt = None
         kconfigfunctions.edtlib = None
+
+
+def _filter_visible_hex_overrides(
+    zephyr_base, kconfig_root, conf_files, conditional_hex_overrides, *, edt=None
+):
+    """Returns only overrides whose Kconfig symbol has visibility > 0."""
+    if not conditional_hex_overrides or not os.path.isfile(kconfig_root):
+        return {}
+    kconfig_dir = os.path.abspath(os.path.join(zephyr_base, "scripts", "kconfig"))
+    if kconfig_dir not in sys.path:
+        sys.path.insert(0, kconfig_dir)
+    saved_edt_pickle = os.environ.pop("EDT_PICKLE", None) if edt is not None else None
+    try:
+        import kconfigfunctions
+        import kconfiglib
+    finally:
+        if saved_edt_pickle is not None:
+            os.environ["EDT_PICKLE"] = saved_edt_pickle
+
+    prev_edt = getattr(kconfigfunctions, "edt", None)
+    prev_edtlib = getattr(kconfigfunctions, "edtlib", None)
+    try:
+        if edt is not None:
+            kconfigfunctions.edt = edt
+            kconfigfunctions.edtlib = inspect.getmodule(edt)
+        kconf_probe = kconfiglib.Kconfig(
+            kconfig_root, warn_to_stderr=False, suppress_traceback=True
+        )
+        if conf_files:
+            kconf_probe.load_config(conf_files[0])
+            for cfg in conf_files[1:]:
+                kconf_probe.load_config(cfg, replace=False)
+        visible = {}
+        for sym_name, int_val in conditional_hex_overrides.items():
+            sym = kconf_probe.syms.get(sym_name)
+            if sym is not None and sym.visibility > 0:
+                visible[sym_name] = int_val
+        return visible
+    finally:
+        kconfigfunctions.edt = prev_edt
+        kconfigfunctions.edtlib = prev_edtlib
 
 
 def main():
@@ -2060,11 +2522,28 @@ def main():
             tracker.add(frag)
             if os.path.exists(frag) and frag not in forced_conf_files:
                 forced_conf_files.append(frag)
+        mcuboot_footer_out = {}
         sysbuild_forced_conf = generate_sysbuild_forced_config(
-            zephyr_base, args, tmp_dir, board_dir, tracker=tracker
+            zephyr_base,
+            args,
+            tmp_dir,
+            board_dir,
+            tracker=tracker,
+            edt=edt,
+            mcuboot_footer_out=mcuboot_footer_out,
         )
         if sysbuild_forced_conf:
             forced_conf_files.append(sysbuild_forced_conf)
+
+        conditional_hex_overrides = {}
+        if "rom_end_offset" in mcuboot_footer_out:
+            conditional_hex_overrides["ROM_END_OFFSET"] = (
+                mcuboot_footer_out["rom_end_offset"]
+            )
+        if "update_footer_size" in mcuboot_footer_out:
+            conditional_hex_overrides["MCUBOOT_UPDATE_FOOTER_SIZE"] = (
+                mcuboot_footer_out["update_footer_size"]
+            )
 
         kconfig_root = os.path.join(zephyr_base, "Kconfig")
         app_kconfig = os.path.join(args.app_dir, "Kconfig")
@@ -2085,8 +2564,21 @@ def main():
                 tracker=tracker,
                 edt=edt,
                 forced_input_configs=bool(forced_conf_files),
+                conditional_hex_overrides=conditional_hex_overrides,
             )
         else:
+            if conditional_hex_overrides and sysbuild_forced_conf:
+                visible_overrides = _filter_visible_hex_overrides(
+                    zephyr_base,
+                    kconfig_root,
+                    conf_files + forced_conf_files,
+                    conditional_hex_overrides,
+                    edt=edt,
+                )
+                if visible_overrides:
+                    with open(sysbuild_forced_conf, "a", encoding="utf-8") as f:
+                        for sym_name, int_val in visible_overrides.items():
+                            f.write(f"CONFIG_{sym_name}=0x{int_val:x}\n")
             env = os.environ.copy()
             tracker.add(kconfig_py)
             tmp_config_path = os.path.join(tmp_dir, ".config")
@@ -2130,10 +2622,19 @@ def main():
         with open(autoconf_out, "a") as f:
             f.write(f'#define APP_NAME "{args.app_name}"\n')
 
+        min_sector_count = None
+        if _is_enabled(kconf, "BOOT_MAX_IMG_SECTORS_AUTO"):
+            min_sector_count = _compute_mcuboot_min_sectors(
+                edt,
+                single_slot=_is_enabled(kconf, "SINGLE_APPLICATION_SLOT")
+                or _is_enabled(kconf, "SINGLE_APPLICATION_SLOT_RAM_LOAD"),
+            )
+
         extra_autoconf_defines = [
             ("K_HEAP_MEM_POOL_SIZE", _get_k_heap_mem_pool_size(kconf)),
             ("ZVFS_EVENTFD_SIZE", _get_zvfs_eventfd_size(kconf)),
             ("ZVFS_OPEN_SIZE", _get_zvfs_open_size(kconf)),
+            ("MIN_SECTOR_COUNT", min_sector_count),
         ]
         if any(val is not None for _, val in extra_autoconf_defines):
             with open(autoconf_out, "a") as f:

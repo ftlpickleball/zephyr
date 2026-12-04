@@ -2343,6 +2343,357 @@ class TestKconfigGenValues(unittest.TestCase):
             )
             self.assertEqual(ovs_no_prj_fallback, [str(sb_app_ov)])
 
+    def test_compute_mcuboot_footer_sizes_ram_load_and_swap_move(self):
+        nvm_dev = MagicMock()
+        nvm_dev.compats = ["soc-nv-flash"]
+        erase_prop = MagicMock(val=4096)
+        write_prop = MagicMock(val=32)
+        nvm_dev.props = {
+            "erase-block-size": erase_prop,
+            "write-block-size": write_prop,
+        }
+
+        partitions = MagicMock()
+        partitions.compats = ["fixed-partitions"]
+        partitions.parent = nvm_dev
+
+        slot0 = MagicMock()
+        slot0.compats = []
+        slot0.parent = partitions
+        slot0.regs = [MagicMock(size=8 * 1024 * 1024)]
+
+        slot1 = MagicMock()
+        slot1.compats = []
+        slot1.parent = partitions
+        slot1.regs = [MagicMock(size=8 * 1024 * 1024)]
+
+        edt = MagicMock()
+        edt.label2node = {
+            "slot0_partition": slot0,
+            "slot1_partition": slot1,
+        }
+
+        def make_sb_kconf(true_syms):
+            sb = MagicMock()
+            sb.syms = {
+                name: MagicMock(str_value="y") for name in true_syms
+            }
+            return sb
+
+        # RAM_LOAD_WITH_REVERT + RSA-2048 + write_size=32:
+        # magic=32, swap_data=128 -> upgrade=160 (0xa0); + tlv=336 -> 496 (0x1f0)
+        sb_ram = make_sb_kconf([
+            "BOOTLOADER_MCUBOOT",
+            "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
+            "BOOT_SIGNATURE_TYPE_RSA",
+        ])
+        self.assertEqual(
+            kconfig_gen_values.compute_mcuboot_footer_sizes(sb_ram, edt),
+            (0x1F0, 0xA0),
+        )
+        self.assertEqual(
+            kconfig_gen_values._compute_mcuboot_min_sectors(edt),
+            2048,
+        )
+
+        # SWAP_USING_MOVE + ECDSA-P256 + write_size=8, erase_size=4096, 64 KiB slots (16 sectors):
+        # magic=16, swap_data=32, status=16*24=384 -> trailer=432 -> align_up(432, 4096)=4096
+        # required = 4096 + 150 + 4096 = 8342; upgrade = 4096 + 4096 = 8192
+        write_prop.val = 8
+        slot0.regs = [MagicMock(size=64 * 1024)]
+        slot1.regs = [MagicMock(size=64 * 1024)]
+        sb_move = make_sb_kconf([
+            "BOOTLOADER_MCUBOOT",
+            "MCUBOOT_MODE_SWAP_USING_MOVE",
+            "BOOT_SIGNATURE_TYPE_ECDSA_P256",
+        ])
+        self.assertEqual(
+            kconfig_gen_values.compute_mcuboot_footer_sizes(sb_move, edt),
+            (8342, 8192),
+        )
+
+
+class TestMcubootFooterEdgeCases(unittest.TestCase):
+    def _make_sb_kconf(self, enabled_syms):
+        class _FakeSym:
+            def __init__(self, v):
+                self.str_value = v
+
+        class _FakeKconf:
+            def __init__(self, syms):
+                self.syms = {k: _FakeSym("y") for k in syms}
+
+        return _FakeKconf(enabled_syms)
+
+    def _make_edt(self, slot_size=0x100000, erase_size=None, write_size=8):
+        import types
+
+        props = {}
+        if erase_size is not None:
+            props["erase-block-size"] = types.SimpleNamespace(val=erase_size)
+        if write_size is not None:
+            props["write-block-size"] = types.SimpleNamespace(val=write_size)
+        nvm = types.SimpleNamespace(compats=("soc-nv-flash",), props=props, parent=None)
+        parts = types.SimpleNamespace(compats=("fixed-partitions",), props={}, parent=nvm)
+        slot0 = types.SimpleNamespace(
+            regs=(types.SimpleNamespace(size=slot_size),), parent=parts
+        )
+        slot1 = types.SimpleNamespace(
+            regs=(types.SimpleNamespace(size=slot_size),), parent=parts
+        )
+        return types.SimpleNamespace(
+            label2node={"slot0_partition": slot0, "slot1_partition": slot1}
+        )
+
+    def test_rsa_3072_and_auto_fallback_and_inline_comments(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_bz = Path(tmpdir, "mcuboot_mod", "boot", "zephyr")
+            (mod_bz / "boards").mkdir(parents=True)
+            (mod_bz / "prj.conf").write_text("", encoding="utf-8")
+            (mod_bz / "boards" / "my_board.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n # manual override\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=512 # 2MB / 4KB\n"
+                "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN=3072 # RSA-3072\n",
+                encoding="utf-8",
+            )
+            tracker = kconfig_utils.InputRecorder()
+            auto, sectors, enctlv, rsa_len = kconfig_gen_values._read_mcuboot_conf_overrides(
+                "",
+                "",
+                "my_board",
+                "",
+                "",
+                modules=[str(Path(tmpdir, "mcuboot_mod"))],
+                tracker=tracker,
+            )
+            self.assertFalse(auto)
+            self.assertEqual(sectors, 512)
+            self.assertFalse(enctlv)
+            self.assertEqual(rsa_len, 3072)
+
+            sb = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
+                "BOOT_SIGNATURE_TYPE_RSA",
+            ])
+            edt_no_erase = self._make_edt(erase_size=None, write_size=8)
+            rom_2048, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb, edt_no_erase, rsa_len=2048
+            )
+            rom_3072, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb, edt_no_erase, rsa_len=3072
+            )
+            self.assertEqual(rom_3072 - rom_2048, 128)
+
+            # When max_sectors_auto=True and slot_min_sectors==0, stale max_img_sectors is ignored (uses 128)
+            sb_swap = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SWAP_SCRATCH",
+                "BOOT_SIGNATURE_TYPE_RSA",
+            ])
+            rom_auto, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb_swap, edt_no_erase, max_sectors_auto=True, max_img_sectors=2048
+            )
+            rom_128, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb_swap, edt_no_erase, max_sectors_auto=False, max_img_sectors=128
+            )
+            self.assertEqual(rom_auto, rom_128)
+
+            # swap_save_enctlv ignored on SINGLE_APP
+            sb_single = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SINGLE_APP",
+                "BOOT_SIGNATURE_TYPE_RSA",
+                "BOOT_ENCRYPTION",
+            ])
+            self.assertEqual(
+                kconfig_gen_values.compute_mcuboot_footer_sizes(
+                    sb_single, edt_no_erase, swap_save_enctlv=True
+                ),
+                kconfig_gen_values.compute_mcuboot_footer_sizes(
+                    sb_single, edt_no_erase, swap_save_enctlv=False
+                ),
+            )
+
+    def test_mcuboot_conf_overrides_tracks_negative_modules_and_reads_yml_and_sysbuild_conf(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zephyr_base = tmp / "zephyr"
+            (zephyr_base / "share" / "sysbuild").mkdir(parents=True)
+            (zephyr_base / "share" / "sysbuild" / "Kconfig").write_text(
+                'config BOOTLOADER_MCUBOOT\n\tbool "MCUboot"\n'
+                'config MCUBOOT_MODE_SWAP_SCRATCH\n\tbool "Swap scratch"\n'
+                'config BOOT_SIGNATURE_TYPE_RSA\n\tbool "RSA"\n'
+                'config BOOT_ENCRYPTION\n\tbool "Enc"\n',
+                encoding="utf-8",
+            )
+            mod_other = tmp / "other_mod"
+            mod_other.mkdir()
+            mod_mcuboot = tmp / "mcuboot_mod"
+            (mod_mcuboot / "boot" / "zephyr").mkdir(parents=True)
+            (mod_mcuboot / "boot" / "zephyr" / "prj.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=y\n", encoding="utf-8"
+            )
+
+            app_dir = tmp / "my_app"
+            (app_dir / "boards").mkdir(parents=True)
+            (app_dir / "boot_base.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=256\n",
+                encoding="utf-8",
+            )
+            (app_dir / "boot_board.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=64\n"
+                "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN=3072\n",
+                encoding="utf-8",
+            )
+            (app_dir / "sysbuild.yml").write_text(
+                "helpers:\n"
+                "  mcuboot:\n"
+                '    target: "@mcuboot//boot/zephyr:mcuboot"\n'
+                "    conf_fragments:\n"
+                "      - boot_base.conf\n",
+                encoding="utf-8",
+            )
+            (app_dir / "boards" / "my_board.sysbuild.yml").write_text(
+                "helpers:\n"
+                "  mcuboot:\n"
+                '    target: "@mcuboot//boot/zephyr:mcuboot"\n'
+                "    conf_fragments:\n"
+                "      - boot_board.conf\n",
+                encoding="utf-8",
+            )
+            (app_dir / "sysbuild.conf").write_text(
+                "SB_CONFIG_BOOTLOADER_MCUBOOT=y\n"
+                "SB_CONFIG_MCUBOOT_MODE_SWAP_SCRATCH=y\n"
+                "SB_CONFIG_BOOT_SIGNATURE_TYPE_RSA=y\n"
+                "SB_CONFIG_BOOT_ENCRYPTION=y\n"
+                "mcuboot_CONFIG_BOOT_SWAP_SAVE_ENCTLV=y\n",
+                encoding="utf-8",
+            )
+
+            board_dir = tmp / "board"
+            board_dir.mkdir()
+            out_dir = tmp / "out"
+            out_dir.mkdir()
+            args = MagicMock()
+            args.app_dir = str(app_dir)
+            args.app_name = "my_app"
+            args.helper_name = ""
+            args.sysbuild_app_dir = None
+            args.modules = [str(mod_other), str(mod_mcuboot)]
+            args.forced_conf_fragments = []
+
+            edt = self._make_edt(slot_size=0x100000, erase_size=4096, write_size=8)
+            tracker = kconfig_utils.InputRecorder()
+            footer_out = {}
+            sb = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SWAP_SCRATCH",
+                "BOOT_SIGNATURE_TYPE_RSA",
+                "BOOT_ENCRYPTION",
+            ])
+            sb.kconfig_filenames = []
+            sb.load_config = MagicMock()
+            sb.syms["BOOTLOADER_MCUBOOT"].set_value = MagicMock()
+            fake_kconfiglib = MagicMock()
+            fake_kconfiglib.Kconfig.return_value = sb
+            with patch.dict(sys.modules, {"kconfiglib": fake_kconfiglib}), patch.dict(
+                os.environ,
+                {
+                    "BOARD": "my_board",
+                    "BOARD_QUALIFIERS": "",
+                    "BOARD_REVISION": "",
+                    "srctree": str(zephyr_base),
+                },
+                clear=False,
+            ):
+                kconfig_gen_values.generate_sysbuild_forced_config(
+                    str(zephyr_base),
+                    args,
+                    str(out_dir),
+                    str(board_dir),
+                    tracker=tracker,
+                    edt=edt,
+                    mcuboot_footer_out=footer_out,
+                )
+
+            # Negative lookup on earlier module's boot/zephyr/prj.conf is tracked
+            self.assertIn(
+                os.path.realpath(str(mod_other / "boot" / "zephyr" / "prj.conf")),
+                tracker.files,
+            )
+            # Board-specific sysbuild.yml conf_fragments (64 sectors, RSA-3072)
+            # + sysbuild.conf mcuboot_CONFIG_BOOT_SWAP_SAVE_ENCTLV=y were applied
+            expected = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb,
+                edt,
+                max_sectors_auto=False,
+                max_img_sectors=64,
+                swap_save_enctlv=True,
+                rsa_len=3072,
+            )
+            self.assertEqual(
+                (footer_out["rom_end_offset"], footer_out["update_footer_size"]),
+                expected,
+            )
+
+    def test_filter_visible_hex_overrides_respects_symbol_visibility(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zephyr_base = tmp / "zephyr"
+            (zephyr_base / "scripts" / "kconfig").mkdir(parents=True)
+            kconfig_file = tmp / "Kconfig"
+            kconfig_file.write_text("# dummy\n", encoding="utf-8")
+            conf_no_img = tmp / "no_img.conf"
+            conf_no_img.write_text("# CONFIG_IMG_MANAGER is not set\n", encoding="utf-8")
+            conf_with_img = tmp / "with_img.conf"
+            conf_with_img.write_text("CONFIG_IMG_MANAGER=y\n", encoding="utf-8")
+
+            class _FakeProbeKconf:
+                def __init__(self, *_args, **_kwargs):
+                    self.syms = {
+                        "ROM_END_OFFSET": types.SimpleNamespace(visibility=2),
+                        "MCUBOOT_UPDATE_FOOTER_SIZE": types.SimpleNamespace(visibility=0),
+                    }
+
+                def load_config(self, cfg_path, replace=True):
+                    if "CONFIG_IMG_MANAGER=y" in Path(cfg_path).read_text(encoding="utf-8"):
+                        self.syms["MCUBOOT_UPDATE_FOOTER_SIZE"].visibility = 2
+
+            fake_kconfiglib = types.SimpleNamespace(Kconfig=_FakeProbeKconf)
+            fake_kconfigfunctions = types.SimpleNamespace(edt=None, edtlib=None)
+            overrides = {"ROM_END_OFFSET": 0x1F0, "MCUBOOT_UPDATE_FOOTER_SIZE": 0xA0}
+            with patch.dict(
+                sys.modules,
+                {
+                    "kconfiglib": fake_kconfiglib,
+                    "kconfigfunctions": fake_kconfigfunctions,
+                },
+            ):
+                vis_no_img = kconfig_gen_values._filter_visible_hex_overrides(
+                    str(zephyr_base), str(kconfig_file), [str(conf_no_img)], overrides
+                )
+                vis_with_img = kconfig_gen_values._filter_visible_hex_overrides(
+                    str(zephyr_base), str(kconfig_file), [str(conf_with_img)], overrides
+                )
+            self.assertEqual(vis_no_img, {"ROM_END_OFFSET": 0x1F0})
+            self.assertEqual(vis_with_img, overrides)
+
+            # Root-package //:file labels resolve under the workspace root without a leading slash.
+            (tmp / "MODULE.bazel").write_text("", encoding="utf-8")
+            sub_app = tmp / "apps" / "main"
+            sub_app.mkdir(parents=True)
+            self.assertEqual(
+                kconfig_gen_values._resolve_sysbuild_yml_path(
+                    str(sub_app), "//:root_boot.conf"
+                ),
+                str(tmp / "root_boot.conf"),
+            )
+
 
 if __name__ == '__main__':
     unittest.main()
