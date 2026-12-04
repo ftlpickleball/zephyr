@@ -271,20 +271,7 @@ selects.config_setting_group(
 zephyr_cc_library(
     name = "sensor_config_sensor_clock_rtc_or_config_sensor_clock_counter_deps",
     srcs = [
-    ],
-    hdrs = glob(
-        ["*.h"],
-        allow_empty = True,
-    ),
-    deps = [
-    ] + select({
-        "//conditions:default": [":sensor_config_sensor_clock_rtc_or_config_sensor_clock_counter_deps_else_deps"],
-    }),
-)
-
-zephyr_cc_library(
-    name = "sensor_config_sensor_clock_rtc_or_config_sensor_clock_counter_deps_else_deps",
-    srcs = [
+        "sensor_clock_external.c",
     ],
     hdrs = glob(
         ["*.h"],
