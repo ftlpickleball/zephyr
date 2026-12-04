@@ -218,53 +218,71 @@ def _version_header_impl(ctx):
     version_content = ctx.read(version_file)
     template_content = ctx.read(version_template)
 
-    # Extract version components using string manipulation
+    # Extract version components matching cmake/modules/version.cmake.
     version_major = 0
     version_minor = 0
     patchlevel = 0
     version_tweak = 0
+    version_extra = ""
     for line in version_content.splitlines():
         if line.startswith("VERSION_MAJOR"):
-            version_major = int(line.split("=")[1].strip())
+            version_major = int(line.split("=", 1)[1].strip())
         elif line.startswith("VERSION_MINOR"):
-            version_minor = int(line.split("=")[1].strip())
+            version_minor = int(line.split("=", 1)[1].strip())
         elif line.startswith("PATCHLEVEL"):
-            patchlevel = int(line.split("=")[1].strip())
+            patchlevel = int(line.split("=", 1)[1].strip())
         elif line.startswith("VERSION_TWEAK"):
-            version_tweak = int(line.split("=")[1].strip())
+            version_tweak = int(line.split("=", 1)[1].strip())
+        elif line.startswith("EXTRAVERSION"):
+            version_extra = line.split("=", 1)[1].strip()
 
     version_type = ctx.attr.VERSION_TYPE
     zephyr_version_code = (version_major << 16) | (version_minor << 8) | patchlevel
-    kernelversion = (zephyr_version_code << 8) | version_tweak
-    kernelversion_hex = "0x%x" % kernelversion
-    kernel_version_number_hex = "0x%x" % zephyr_version_code
-    kernel_version_major = version_major
-    kernel_version_minor = version_minor
-    kernel_patchlevel = patchlevel
-    kernel_version_tweak = version_tweak
-    kernel_version_string = "{}.{}.{}-{}".format(version_major, version_minor, patchlevel, version_tweak)
-    kernel_version_extended_string = kernel_version_string + "+0"
-    kernel_version_tweak_string = "{}.{}.{}-0".format(version_major, version_minor, patchlevel)
-    build_version_name = "BUILD_VERSION"
+    version_num = (zephyr_version_code << 8) | version_tweak
+    without_tweak = "{}.{}.{}".format(version_major, version_minor, patchlevel)
+    with_tweak = "{}+{}".format(without_tweak, version_tweak)
+    version_string = (
+        "{}-{}".format(without_tweak, version_extra)
+        if version_extra
+        else without_tweak
+    )
+    version_tweak_string = with_tweak
+    version_extended_string = "{}+{}".format(version_string, version_tweak)
+    build_version_name = (
+        "BUILD_VERSION"
+        if version_type == "KERNEL"
+        else version_type + "_BUILD_VERSION"
+    )
 
     template_dict = {
         "VERSION_TYPE": version_type,
         "ZEPHYR_VERSION_CODE": str(zephyr_version_code),
-        "KERNELVERSION": kernelversion_hex,
-        "KERNEL_VERSION_NUMBER": kernel_version_number_hex,
-        "KERNEL_VERSION_MAJOR": str(kernel_version_major),
-        "KERNEL_VERSION_MINOR": str(kernel_version_minor),
-        "KERNEL_PATCHLEVEL": str(kernel_patchlevel),
-        "KERNEL_VERSION_TWEAK": str(kernel_version_tweak),
-        "KERNEL_VERSION_STRING": kernel_version_string,
-        "KERNEL_VERSION_EXTENDED_STRING": kernel_version_extended_string,
-        "KERNEL_VERSION_TWEAK_STRING": kernel_version_tweak_string,
-        "KERNEL_VERSION_CUSTOMIZATION": "",
+        version_type + "VERSION": "0x%x" % version_num,
+        version_type + "_VERSION_NUMBER": "0x%x" % zephyr_version_code,
+        version_type + "_VERSION_MAJOR": str(version_major),
+        version_type + "_VERSION_MINOR": str(version_minor),
+        version_type + "_PATCHLEVEL": str(patchlevel),
+        version_type + "_VERSION_TWEAK": str(version_tweak),
+        version_type + "_VERSION_EXTRA": version_extra,
+        version_type + "_VERSION_STRING": version_string,
+        version_type + "_VERSION_EXTENDED_STRING": version_extended_string,
+        version_type + "_VERSION_TWEAK_STRING": version_tweak_string,
+        version_type + "_VERSION_CUSTOMIZATION": "",
         "BUILD_VERSION_NAME": build_version_name,
-        "BUILD_VERSION": "v" + kernel_version_string,
+        build_version_name: "v" + version_string,
     }
 
-    template_content = template_content.replace("#cmakedefine", "#define")
+    if version_type == "KERNEL":
+        template_content = template_content.replace("#cmakedefine", "#define")
+    else:
+        lines = []
+        for line in template_content.splitlines():
+            if line.startswith("#cmakedefine "):
+                macro_tok = line[len("#cmakedefine "):].split(" ", 1)[0].split("(", 1)[0]
+                lines.append("/* #undef %s */" % macro_tok)
+            else:
+                lines.append(line)
+        template_content = "\n".join(lines) + "\n"
 
     for variable, value in template_dict.items():
         template_content = template_content.replace("@" + variable + "@", value)
@@ -945,6 +963,16 @@ def _zephyr_setup_core_impl(mctx):
         local_modules = local_modules,
     )
 
+    # WARNING: @zephyr_kconfig//:CONFIG_* flags are internal outputs populated by
+    # per-(app, board) @zc_* platform(flags = ...) definitions during zephyr_transition.
+    # NEVER pass --@zephyr_kconfig//:CONFIG_*=... on the Bazel CLI or in .bazelrc:
+    # zephyr_transition intentionally omits the ~10,000 Kconfig flags from
+    # transition(inputs = ...) to preserve Skyframe performance, so transitioned
+    # zephyr_app targets take their Kconfig values exclusively from @zc_*'s evaluated
+    # .config / autoconf.h (silently ignoring CLI --@zephyr_kconfig// overrides and
+    # causing split-brain builds against autoconf.h). Always set Kconfig options via
+    # prj.conf, boards/<board>.conf, or sysbuild fragments instead.
+    #
     # The order the schema generator used to see these in, from state.json (sorted keys): board
     # packages by first appearance in board_index, and auto-linked modules by name.
     board_dirs = {board_index[b]: True for b in sorted(board_index.keys())}.keys()

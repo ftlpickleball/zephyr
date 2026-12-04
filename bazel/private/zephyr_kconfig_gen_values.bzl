@@ -27,6 +27,7 @@ _ZC_ZEPHYR_DEP_SUFFIXES = (
     "/archs.yml",
     "/module.yml",
     "/module.yaml",
+    "/VERSION",
     "/version.h.in",
     "/Kconfig.sysbuild",
 )

@@ -1819,6 +1819,97 @@ class TestKconfigGenValues(unittest.TestCase):
         syms["KERNEL_MEM_POOL"] = make_sym("KERNEL_MEM_POOL", "n")
         self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 0)
 
+    def test_app_version_env_vars_and_header_generation(self):
+        (self.zephyr_base / "VERSION").write_text(
+            "VERSION_MAJOR = 4\nVERSION_MINOR = 4\nPATCHLEVEL = 2\n"
+            "VERSION_TWEAK = 0\nEXTRAVERSION =\n"
+        )
+        (self.zephyr_base / "version.h.in").write_text(
+            "#ifndef _@VERSION_TYPE@_VERSION_H_\n"
+            "#define _@VERSION_TYPE@_VERSION_H_\n"
+            "#cmakedefine ZEPHYR_VERSION_CODE @ZEPHYR_VERSION_CODE@\n"
+            "#define @VERSION_TYPE@VERSION @@VERSION_TYPE@VERSION@\n"
+            "#define @VERSION_TYPE@_VERSION_MAJOR @@VERSION_TYPE@_VERSION_MAJOR@\n"
+            "#define @VERSION_TYPE@_EXTRAVERSION @@VERSION_TYPE@_VERSION_EXTRA@\n"
+            '#define @VERSION_TYPE@_VERSION_STRING "@@VERSION_TYPE@_VERSION_STRING@"\n'
+            '#define @VERSION_TYPE@_VERSION_EXTENDED_STRING "@@VERSION_TYPE@_VERSION_EXTENDED_STRING@"\n'
+            '#define @VERSION_TYPE@_VERSION_TWEAK_STRING "@@VERSION_TYPE@_VERSION_TWEAK_STRING@"\n'
+            "#define @BUILD_VERSION_NAME@ @@BUILD_VERSION_NAME@@\n"
+            "#endif\n"
+        )
+
+        # Test module-root VERSION fallback for @mcuboot (boot/zephyr)
+        mcuboot_root = Path(self.test_dir) / "external" / "mcuboot+"
+        mcuboot_app = mcuboot_root / "boot" / "zephyr"
+        mcuboot_app.mkdir(parents=True)
+        (mcuboot_root / "VERSION").write_text(
+            "VERSION_MAJOR = 2\nVERSION_MINOR = 4\nPATCHLEVEL = 0\n"
+            "VERSION_TWEAK = 99\nEXTRAVERSION = rc1\n"
+        )
+
+        out_dir = os.path.join(self.test_dir, "out_app_ver")
+        board_dir = str(self.zephyr_base / "boards" / "arm" / "nrf52840dk")
+        args = MagicMock()
+        args.board = "nrf52840dk"
+        args.app_dir = str(mcuboot_app)
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.parent_platform = "//platforms:test"
+        args.kconfig_symbols_file = None
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args, str(self.zephyr_base), out_dir, board_dir, tracker=tracker
+            )
+            self.assertEqual(os.environ.get("KERNELVERSION"), "0x4040200")
+            self.assertEqual(os.environ.get("VERSION_MAJOR"), "2")
+            self.assertEqual(os.environ.get("APP_VERSION_MAJOR"), "2")
+            self.assertEqual(os.environ.get("APP_VERSION_MINOR"), "4")
+            self.assertEqual(os.environ.get("APP_PATCHLEVEL"), "0")
+            self.assertEqual(os.environ.get("APP_TWEAK"), "99")
+            self.assertEqual(os.environ.get("APP_VERSION_STRING"), "2.4.0-rc1")
+            self.assertEqual(
+                os.environ.get("APP_VERSION_EXTENDED_STRING"), "2.4.0-rc1+99"
+            )
+            self.assertEqual(
+                os.environ.get("APP_VERSION_TWEAK_STRING"), "2.4.0+99"
+            )
+            self.assertEqual(os.environ.get("APPVERSION"), "2.4.0-rc1")
+
+        hdr_path = kconfig_gen_values.generate_app_version_header(
+            str(self.zephyr_base), str(mcuboot_app), out_dir, tracker=tracker
+        )
+        self.assertIsNotNone(hdr_path)
+        hdr = Path(hdr_path).read_text()
+        self.assertIn("/* #undef ZEPHYR_VERSION_CODE */", hdr)
+        self.assertIn("#define APP_EXTRAVERSION rc1", hdr)
+        self.assertIn('#define APP_VERSION_STRING "2.4.0-rc1"', hdr)
+        self.assertIn('#define APP_VERSION_EXTENDED_STRING "2.4.0-rc1+99"', hdr)
+        self.assertIn('#define APP_VERSION_TWEAK_STRING "2.4.0+99"', hdr)
+        self.assertIn("#define APP_BUILD_VERSION v2.4.0-rc1", hdr)
+        self.assertNotIn("@", hdr)
+
+        # Kernel version rendering with empty EXTRAVERSION followed by another key
+        (self.zephyr_base / "VERSION").write_text(
+            "VERSION_MAJOR = 4\nVERSION_MINOR = 4\nPATCHLEVEL = 2\n"
+            "EXTRAVERSION =\nVERSION_TWEAK = 0\n"
+        )
+        kparsed = kconfig_gen_values._parse_zephyr_version_file(
+            str(self.zephyr_base / "VERSION")
+        )
+        self.assertEqual(kparsed["extra"], "")
+        self.assertEqual(kparsed["tweak"], 0)
+        khdr = kconfig_gen_values._render_version_header(
+            (self.zephyr_base / "version.h.in").read_text(), kparsed, "KERNEL"
+        )
+        self.assertIn("#define ZEPHYR_VERSION_CODE 263170", khdr)
+        self.assertIn("#define KERNEL_EXTRAVERSION ", khdr)
+        self.assertIn('#define KERNEL_VERSION_STRING "4.4.2"', khdr)
+        self.assertIn('#define KERNEL_VERSION_TWEAK_STRING "4.4.2+0"', khdr)
+        self.assertIn("#define BUILD_VERSION v4.4.2", khdr)
+        self.assertNotIn("@", khdr)
+
 
 if __name__ == '__main__':
     unittest.main()

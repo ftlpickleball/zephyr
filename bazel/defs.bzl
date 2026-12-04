@@ -175,7 +175,7 @@ def _dts_cc_library_impl(ctx):
             "--dts-out",
             output_dts.path,
             "--dtc-flags",
-            "Wno-simple_bus_reg",
+            "-Wno-simple_bus_reg",
         ],
         mnemonic = "DtsGenEdtPickle",
         progress_message = "Generating EDT pickle",
@@ -308,7 +308,7 @@ def _syscall_library_files_impl(ctx):
             # Technically this should only apply when CONFIG_USERSPACE is set,
             # but it doesn't seem to hurt non-userspace builds.
             "--gen-mrsh-files",
-        ],
+        ] + ctx.attr.gen_syscalls_args,
         mnemonic = "GenSyscalls",
         progress_message = "Generating syscalls",
     )
@@ -354,7 +354,7 @@ def _syscall_library_files_impl(ctx):
 # Collects filegroups that use syscalls, and generates .h and .c files
 # necessary for the syscall header library. The output should be consumed by
 # a cc_library.
-syscall_library_files = rule(
+_syscall_library_files = rule(
     implementation = _syscall_library_files_impl,
     attrs = {
         "client_files": attr.label_list(
@@ -362,6 +362,9 @@ syscall_library_files = rule(
             allow_files = True,
         ),
         "scan_files": attr.label_list(allow_files = True),
+        "gen_syscalls_args": attr.string_list(
+            doc = "Extra flags forwarded to scripts/build/gen_syscalls.py.",
+        ),
         "_parse_syscalls": attr.label(
             default = "//scripts/build:parse_syscalls",
             executable = True,
@@ -379,6 +382,28 @@ syscall_library_files = rule(
     toolchains = use_cpp_toolchain(),
     fragments = ["cpp"],
 )
+
+def syscall_library_files(name, gen_syscalls_args = None, **kwargs):
+    if gen_syscalls_args == None:
+        gen_syscalls_args = select({
+            "@zephyr_kconfig//:CONFIG_TIMEOUT_64BIT=true": [
+                "--split-type",
+                "k_timeout_t",
+                "--split-type",
+                "k_ticks_t",
+            ],
+            "//conditions:default": [],
+        }) + select({
+            "@zephyr_kconfig//:CONFIG_64BIT=true": [
+                "--long-registers",
+            ],
+            "//conditions:default": [],
+        })
+    _syscall_library_files(
+        name = name,
+        gen_syscalls_args = gen_syscalls_args,
+        **kwargs
+    )
 
 def _device_api_linker_files_impl(ctx):
     output_filename = "device-api-sections.ld"

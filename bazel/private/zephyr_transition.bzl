@@ -103,6 +103,10 @@ To fix this, you can either:
         "//bazel:sysbuild_context": "",
     }
 
+# NOTE: Do NOT add @zephyr_kconfig//:CONFIG_* flags to `inputs` (there are ~10,000
+# symbols, which would severely degrade Skyframe performance). @zephyr_kconfig flags
+# are strictly internal outputs of @zc_* `platform(flags = ...)` targets and must
+# never be passed on the Bazel CLI (see warning in bazel/setup.bzl).
 zephyr_transition = transition(
     implementation = zephyr_transition_impl,
     inputs = [

@@ -110,13 +110,169 @@ def _detect_pre_dt_board_compiler(board_dir, board_qualifiers, tracker=None):
     return detected
 
 
+def _parse_zephyr_version_file(version_path):
+    """Parses a Zephyr/MCUboot VERSION file matching cmake/modules/version.cmake."""
+    try:
+        ver = Path(version_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m_major = re.search(r"(?m)^[ \t]*VERSION_MAJOR[ \t]*=[ \t]*([0-9]+)", ver)
+    m_minor = re.search(r"(?m)^[ \t]*VERSION_MINOR[ \t]*=[ \t]*([0-9]+)", ver)
+    m_patch = re.search(r"(?m)^[ \t]*PATCHLEVEL[ \t]*=[ \t]*([0-9]+)", ver)
+    m_tweak = re.search(r"(?m)^[ \t]*VERSION_TWEAK[ \t]*=[ \t]*([0-9]+)", ver)
+    if not (m_major and m_minor and m_patch):
+        return None
+    major = int(m_major.group(1))
+    minor = int(m_minor.group(1))
+    patch = int(m_patch.group(1))
+    tweak = int(m_tweak.group(1)) if m_tweak else 0
+    m_extra = re.search(r"(?m)^[ \t]*EXTRAVERSION[ \t]*=[ \t]*([a-zA-Z0-9.\-]*)", ver)
+    extra = m_extra.group(1) if m_extra else ""
+    without_tweak = f"{major}.{minor}.{patch}"
+    with_tweak = f"{without_tweak}+{tweak}"
+    version_string = f"{without_tweak}-{extra}" if extra else without_tweak
+    version_tweak_string = with_tweak
+    version_extended_string = f"{version_string}+{tweak}"
+    version_number_int = (major << 16) | (minor << 8) | patch
+    version_int = (version_number_int << 8) | tweak
+    return {
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "tweak": tweak,
+        "extra": extra,
+        "version_string": version_string,
+        "version_tweak_string": version_tweak_string,
+        "version_extended_string": version_extended_string,
+        "version_number_int": version_number_int,
+        "version_number_hex": f"0x{version_number_int:x}",
+        "version_hex": f"0x{version_int:x}",
+    }
+
+
+def _find_app_version_file(app_dir, *, tracker=None):
+    """Finds VERSION in app_dir (or module root ../../VERSION for boot/zephyr)."""
+    if not isinstance(app_dir, (str, os.PathLike)) or not app_dir:
+        return None
+    abs_app = os.path.abspath(str(app_dir))
+    cand_paths = [os.path.join(abs_app, "VERSION")]
+    if abs_app.replace("\\", "/").rstrip("/").endswith("/boot/zephyr"):
+        cand_paths.append(
+            os.path.normpath(os.path.join(abs_app, "..", "..", "VERSION"))
+        )
+    for p in cand_paths:
+        if tracker is not None:
+            tracker.add(p)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _render_version_header(template_content, parsed, version_type="APP"):
+    """Renders version.h.in for KERNEL or APP matching cmake/gen_version_h.cmake."""
+    build_version_name = (
+        "BUILD_VERSION"
+        if version_type == "KERNEL"
+        else f"{version_type}_BUILD_VERSION"
+    )
+    template_dict = {
+        "VERSION_TYPE": version_type,
+        "ZEPHYR_VERSION_CODE": str(parsed["version_number_int"]),
+        f"{version_type}VERSION": parsed["version_hex"],
+        f"{version_type}_VERSION_NUMBER": parsed["version_number_hex"],
+        f"{version_type}_VERSION_MAJOR": str(parsed["major"]),
+        f"{version_type}_VERSION_MINOR": str(parsed["minor"]),
+        f"{version_type}_PATCHLEVEL": str(parsed["patch"]),
+        f"{version_type}_VERSION_TWEAK": str(parsed["tweak"]),
+        f"{version_type}_VERSION_EXTRA": parsed["extra"],
+        f"{version_type}_VERSION_STRING": parsed["version_string"],
+        f"{version_type}_VERSION_EXTENDED_STRING": parsed[
+            "version_extended_string"
+        ],
+        f"{version_type}_VERSION_TWEAK_STRING": parsed["version_tweak_string"],
+        f"{version_type}_VERSION_CUSTOMIZATION": "",
+        "BUILD_VERSION_NAME": build_version_name,
+        build_version_name: "v" + parsed["version_string"],
+    }
+    if version_type == "KERNEL":
+        rendered = template_content.replace("#cmakedefine", "#define")
+    else:
+        lines = []
+        for line in template_content.splitlines():
+            if line.startswith("#cmakedefine "):
+                macro_tok = (
+                    line[len("#cmakedefine ") :]
+                    .split(" ", 1)[0]
+                    .split("(", 1)[0]
+                )
+                lines.append(f"/* #undef {macro_tok} */")
+            else:
+                lines.append(line)
+        rendered = "\n".join(lines) + "\n"
+    for variable, value in template_dict.items():
+        rendered = rendered.replace("@" + variable + "@", value)
+    return rendered
+
+
+def generate_app_version_header(zephyr_base, app_dir, output_dir, *, tracker=None):
+    """Generates <output_dir>/zephyr/app_version.h when an app VERSION file exists."""
+    ver_file = _find_app_version_file(app_dir, tracker=tracker)
+    if not ver_file:
+        return None
+    parsed = _parse_zephyr_version_file(ver_file)
+    if not parsed:
+        return None
+    template_path = os.path.join(zephyr_base, "version.h.in")
+    if tracker is not None:
+        tracker.add(template_path)
+    if not os.path.isfile(template_path):
+        return None
+    template_content = Path(template_path).read_text(encoding="utf-8")
+    out_path = os.path.join(output_dir, "zephyr", "app_version.h")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    Path(out_path).write_text(
+        _render_version_header(template_content, parsed, "APP"),
+        encoding="utf-8",
+    )
+    return out_path
+
+
 def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None):
     kconfig_utils.sanitize_host_env()
     os.environ["srctree"] = zephyr_base
     os.environ["ZEPHYR_BASE"] = zephyr_base
     os.environ["KCONFIG_BINARY_DIR"] = output_dir
-    if getattr(args, "app_dir", None):
-        os.environ["APPLICATION_SOURCE_DIR"] = os.path.abspath(str(args.app_dir))
+    app_dir_val = getattr(args, "app_dir", None)
+    if isinstance(app_dir_val, (str, os.PathLike)) and app_dir_val:
+        os.environ["APPLICATION_SOURCE_DIR"] = os.path.abspath(str(app_dir_val))
+
+    kernel_ver_file = os.path.join(zephyr_base, "VERSION")
+    if tracker is not None:
+        tracker.add(kernel_ver_file)
+    if os.path.isfile(kernel_ver_file):
+        kver = _parse_zephyr_version_file(kernel_ver_file)
+        if kver:
+            os.environ["KERNELVERSION"] = kver["version_hex"]
+
+    app_ver_file = _find_app_version_file(app_dir_val, tracker=tracker)
+    if app_ver_file:
+        aver = _parse_zephyr_version_file(app_ver_file)
+        if aver:
+            os.environ["VERSION_MAJOR"] = str(aver["major"])
+            os.environ["APP_VERSION_MAJOR"] = str(aver["major"])
+            os.environ["APP_VERSION_MINOR"] = str(aver["minor"])
+            os.environ["APP_PATCHLEVEL"] = str(aver["patch"])
+            os.environ["APP_TWEAK"] = str(aver["tweak"])
+            os.environ["APP_VERSION_TWEAK"] = str(aver["tweak"])
+            os.environ["APP_VERSION_EXTRA"] = aver["extra"]
+            os.environ["APP_VERSION_STRING"] = aver["version_string"]
+            os.environ["APP_VERSION_EXTENDED_STRING"] = aver[
+                "version_extended_string"
+            ]
+            os.environ["APP_VERSION_TWEAK_STRING"] = aver[
+                "version_tweak_string"
+            ]
+            os.environ["APPVERSION"] = aver["version_string"]
 
     # Replicate Zephyr SDK compiler capabilities for Kconfig
     os.environ["TOOLCHAIN_HAS_PICOLIBC"] = "y"
@@ -768,7 +924,7 @@ def generate_edt_pickle(zephyr_base, output_dir, dts_roots, merged_dts_path, *, 
             "--dts-out",
             rel_dts_debug,
             "--dtc-flags",
-            "Wno-simple_bus_reg",
+            "-Wno-simple_bus_reg",
         ])
         subprocess.run(
             gen_edt_args,
@@ -796,7 +952,7 @@ def generate_edt_pickle(zephyr_base, output_dir, dts_roots, merged_dts_path, *, 
             "--edt-pickle-out",
             rel_edt_pickle,
             "--dtc-flags",
-            "Wno-simple_bus_reg",
+            "-Wno-simple_bus_reg",
         ])
         subprocess.run(
             cmd,
@@ -1381,12 +1537,26 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
     target_name = kconfig_utils.sanitize_name_for_target(soc_name)
     print(f"DEBUG: soc_name={soc_name}, target_name={target_name}")
 
+    has_app_version_h = os.path.isfile(
+        os.path.join(output_dir, "zephyr", "app_version.h")
+    )
+    exported = [
+        '"zephyr/autoconf.h"',
+        '"zephyr/devicetree_generated.h"',
+        '".config"',
+        '"edt.pickle"',
+    ]
+    autoconf_hdrs = ['"zephyr/autoconf.h"']
+    if has_app_version_h:
+        exported.append('"zephyr/app_version.h"')
+        autoconf_hdrs.append('"zephyr/app_version.h"')
+
     with open(os.path.join(output_dir, "BUILD.bazel"), "w") as f:
         f.write('load("@rules_cc//cc:defs.bzl", "cc_library")\n')
         f.write('load("@zephyr//bazel:cc_library.bzl", "zephyr_cc_library")\n')
         f.write('load("@bazel_skylib//rules/directory:directory.bzl", "directory")\n')
         f.write('package(default_visibility = ["//visibility:public"])\n\n')
-        f.write('exports_files(["zephyr/autoconf.h", "zephyr/devicetree_generated.h", ".config", "edt.pickle"])\n\n')
+        f.write(f'exports_files([{", ".join(exported)}])\n\n')
 
         f.write('cc_library(\n')
         f.write('    name = "devicetree_generated",\n')
@@ -1396,14 +1566,16 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
 
         f.write('cc_library(\n')
         f.write('    name = "autoconf_library",\n')
-        f.write('    hdrs = ["zephyr/autoconf.h"],\n')
+        f.write(f'    hdrs = [{", ".join(autoconf_hdrs)}],\n')
+        if has_app_version_h:
+            f.write('    defines = ["HAS_APP_VERSION=1"],\n')
         f.write('    includes = ["zephyr", "."],\n')
         f.write('    deps = [":devicetree_generated"],\n')
         f.write(')\n\n')
 
         f.write('directory(\n')
         f.write('    name = "autoconf_dir",\n')
-        f.write('    srcs = ["zephyr/autoconf.h"],\n')
+        f.write(f'    srcs = [{", ".join(autoconf_hdrs)}],\n')
         f.write(')\n\n')
 
         f.write('zephyr_cc_library(\n')
@@ -1796,6 +1968,9 @@ def main():
                     if macro_val is not None:
                         f.write(f"#define {macro_name} {macro_val}\n")
 
+        generate_app_version_header(
+            zephyr_base, args.app_dir, output_dir, tracker=tracker
+        )
         generate_config_c(kconf, output_dir, args)
         generate_bazel_build(args, kconf, output_dir, kconfiglib)
 

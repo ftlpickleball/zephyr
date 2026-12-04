@@ -28,7 +28,8 @@ def _filter_zc_deps_test_impl(ctx):
         _ZEPHYR + "scripts/dts/gen_defines.py",
         # Bindings matched by edtlib.
         _ZEPHYR + "dts/bindings/serial/ti,stellaris-uart.yaml",
-        # `app_version.h` template, which kconfig_inputs_sha256 does not cover.
+        # `app_version.h` template and kernel VERSION, which kconfig_inputs_sha256 does not cover.
+        _ZEPHYR + "VERSION",
         _ZEPHYR + "version.h.in",
         # Sysbuild Kconfig files, which @zephyr_kconfig does not parse.
         _ZEPHYR + "share/sysbuild/Kconfig",

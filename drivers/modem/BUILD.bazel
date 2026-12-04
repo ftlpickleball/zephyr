@@ -100,3 +100,11 @@ zephyr_cc_library(
         "//conditions:default": [],
     }),
 )
+
+filegroup(
+    name = "syscall_scan_files",
+    srcs = glob(
+        ["**/*.h"],
+        allow_empty = True,
+    ),
+)
