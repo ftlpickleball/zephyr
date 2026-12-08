@@ -244,3 +244,332 @@ def get_default_board_revision(board_dir: str, board_name: str = "", tracker=Non
             return str(data["revision"]["default"])
         break
     return ""
+
+
+def extract_module_board_root(module_dir: str, *, tracker=None) -> str | None:
+    """Returns a module's board_root directory if declared in zephyr/module.yml."""
+    if not module_dir or not os.path.isdir(module_dir):
+        return None
+    mod_yml = os.path.join(module_dir, "zephyr", "module.yml")
+    if tracker is not None:
+        tracker.add(mod_yml)
+    if not os.path.isfile(mod_yml):
+        return None
+    try:
+        import yaml
+
+        with open(mod_yml, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    build_cfg = data.get("build")
+    if not isinstance(build_cfg, dict):
+        return None
+    settings = build_cfg.get("settings")
+    if not isinstance(settings, dict):
+        return None
+    board_root = settings.get("board_root")
+    if not board_root:
+        return None
+    return os.path.normpath(os.path.join(os.path.abspath(module_dir), str(board_root)))
+
+
+def get_shield_container_dirs(
+    zephyr_base: str = "",
+    oot_dts_roots=(),
+    modules=(),
+    *,
+    include_zephyr_base: bool = True,
+    tracker=None,
+) -> list[str]:
+    """Returns candidate `<board_root>/boards/shields` directories in precedence order."""
+    zb_real = os.path.realpath(zephyr_base) if zephyr_base else ""
+    zb_shields_real = (
+        os.path.realpath(os.path.join(zephyr_base, "boards", "shields"))
+        if zephyr_base
+        else ""
+    )
+
+    raw_containers = []
+    for root in oot_dts_roots or ():
+        if not isinstance(root, (str, os.PathLike)) or not root:
+            continue
+        abs_r = os.path.abspath(str(root))
+        raw_containers.append(os.path.join(abs_r, "boards", "shields"))
+        if os.path.basename(abs_r.rstrip("/\\")) == "boards":
+            raw_containers.append(os.path.join(abs_r, "shields"))
+
+    for mod in modules or ():
+        if not isinstance(mod, (str, os.PathLike)) or not mod:
+            continue
+        mod_board_root = extract_module_board_root(str(mod), tracker=tracker)
+        if mod_board_root:
+            raw_containers.append(os.path.join(mod_board_root, "boards", "shields"))
+
+    if include_zephyr_base and zephyr_base:
+        raw_containers.append(
+            os.path.join(os.path.abspath(zephyr_base), "boards", "shields")
+        )
+
+    result = []
+    seen_real = set()
+    for c in raw_containers:
+        real_c = os.path.realpath(c)
+        if not include_zephyr_base and zb_real:
+            if real_c == zb_shields_real or (real_c + os.sep).startswith(
+                zb_real + os.sep
+            ):
+                continue
+        if real_c not in seen_real:
+            seen_real.add(real_c)
+            result.append(c)
+    return result
+
+
+def discover_shields_in_dir(
+    shields_dir: str, *, tracker=None
+) -> tuple[dict[str, str], list[str], list[str]]:
+    """Scans a `.../shields` directory matching scripts/list_shields.py.
+
+    Returns (shield_to_dir, kconfig_shield_files, kconfig_defconfig_files).
+    """
+    shield_to_dir: dict[str, str] = {}
+    kconfig_shields: list[str] = []
+    kconfig_defconfigs: list[str] = []
+
+    if not os.path.isdir(shields_dir):
+        if tracker is not None:
+            tracker.add(shields_dir)
+        return shield_to_dir, kconfig_shields, kconfig_defconfigs
+
+    if tracker is not None:
+        tracker.add_dir(shields_dir)
+
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+
+    for entry in sorted(os.listdir(shields_dir)):
+        if entry.startswith(".") or entry == "__pycache__":
+            continue
+        maybe_shield = os.path.join(shields_dir, entry)
+        if not os.path.isdir(maybe_shield):
+            continue
+        abs_shield_dir = os.path.abspath(maybe_shield)
+
+        k_shield = os.path.join(abs_shield_dir, "Kconfig.shield")
+        k_defconfig = os.path.join(abs_shield_dir, "Kconfig.defconfig")
+        if tracker is not None:
+            tracker.add(k_shield, k_defconfig)
+        if os.path.isfile(k_shield):
+            kconfig_shields.append(k_shield)
+        if os.path.isfile(k_defconfig):
+            kconfig_defconfigs.append(k_defconfig)
+
+        yml_found = False
+        for yml_name in ("shield.yml", "shield.yaml"):
+            yml_path = os.path.join(abs_shield_dir, yml_name)
+            if tracker is not None:
+                tracker.add(yml_path)
+            if not os.path.isfile(yml_path):
+                continue
+            yml_found = True
+            if yaml is not None:
+                try:
+                    with open(yml_path, "r", encoding="utf-8") as f:
+                        data = yaml.safe_load(f)
+                except Exception:
+                    data = None
+                if isinstance(data, dict):
+                    if isinstance(data.get("shields"), list):
+                        for s_info in data["shields"]:
+                            if isinstance(s_info, dict) and s_info.get("name"):
+                                shield_to_dir.setdefault(
+                                    str(s_info["name"]), abs_shield_dir
+                                )
+                    elif isinstance(data.get("shield"), dict) and data[
+                        "shield"
+                    ].get("name"):
+                        shield_to_dir.setdefault(
+                            str(data["shield"]["name"]), abs_shield_dir
+                        )
+            break
+
+        if not yml_found and os.path.isfile(k_shield):
+            if tracker is not None:
+                tracker.add_dir(abs_shield_dir)
+            for fname in sorted(os.listdir(abs_shield_dir)):
+                if fname.endswith(".overlay"):
+                    sname = fname[: -len(".overlay")]
+                    shield_to_dir.setdefault(sname, abs_shield_dir)
+
+    return shield_to_dir, kconfig_shields, kconfig_defconfigs
+
+
+def discover_oot_shield_kconfigs(
+    zephyr_base: str, oot_dts_roots=(), modules=(), *, tracker=None
+) -> tuple[list[str], list[str]]:
+    """Discovers out-of-tree Kconfig.shield and Kconfig.defconfig files."""
+    kconfig_shields: list[str] = []
+    kconfig_defconfigs: list[str] = []
+    containers = get_shield_container_dirs(
+        zephyr_base,
+        oot_dts_roots,
+        modules,
+        include_zephyr_base=False,
+        tracker=tracker,
+    )
+    for container in containers:
+        _, ks, kd = discover_shields_in_dir(container, tracker=tracker)
+        kconfig_shields.extend(ks)
+        kconfig_defconfigs.extend(kd)
+    return kconfig_shields, kconfig_defconfigs
+
+
+def resolve_shields(
+    shields: list[str],
+    zephyr_base: str,
+    oot_dts_roots=(),
+    modules=(),
+    *,
+    tracker=None,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Resolves shield names to `[(shield_name, shield_dir), ...]` and unique `shield_dirs`."""
+    if not shields:
+        return [], []
+
+    shield_to_dir: dict[str, str] = {}
+    zb_real = os.path.realpath(zephyr_base) if zephyr_base else ""
+    containers = get_shield_container_dirs(
+        zephyr_base,
+        oot_dts_roots,
+        modules,
+        include_zephyr_base=True,
+        tracker=tracker,
+    )
+    for container in containers:
+        is_in_zephyr = bool(
+            zb_real
+            and (os.path.realpath(container) + os.sep).startswith(
+                zb_real + os.sep
+            )
+        )
+        # Avoid recording every unused upstream shield's metadata in @zc_*;
+        # matched shield directories record their own metadata files below.
+        sub_tracker = None if is_in_zephyr else tracker
+        discovered, _, _ = discover_shields_in_dir(
+            container, tracker=sub_tracker
+        )
+        for s_name, s_dir in discovered.items():
+            shield_to_dir.setdefault(s_name, s_dir)
+
+    missing = [s for s in shields if s not in shield_to_dir]
+    if missing:
+        available = ", ".join(sorted(shield_to_dir.keys())) or "(none)"
+        raise RuntimeError(
+            f"No shield named {missing!r} found. Available shields: {available}"
+        )
+
+    resolved: list[tuple[str, str]] = []
+    shield_dirs: list[str] = []
+    for s in shields:
+        s_dir = shield_to_dir[s]
+        resolved.append((s, s_dir))
+        if s_dir not in shield_dirs:
+            shield_dirs.append(s_dir)
+            if tracker is not None:
+                tracker.add(
+                    os.path.join(s_dir, "shield.yml"),
+                    os.path.join(s_dir, "shield.yaml"),
+                    os.path.join(s_dir, "Kconfig.shield"),
+                )
+    return resolved, shield_dirs
+
+
+def _get_shield_board_candidates(
+    board_name: str,
+    board_qualifiers: str,
+    board_revision: str,
+    ext: str,
+) -> list[str]:
+    """Returns shield board override filenames matching CMake zephyr_file(... SHORT)."""
+    parts = [p for p in (board_qualifiers or "").lstrip("/").split("/") if p]
+    if not parts:
+        bases = [board_name]
+    else:
+        full_base = f"{board_name}_{'_'.join(parts)}"
+        short_base = (
+            f"{board_name}_{'_'.join(parts[1:])}"
+            if len(parts) > 1
+            else board_name
+        )
+        bases = _unique([full_base, short_base])
+    cands = [f"{b}.{ext}" for b in bases]
+    if board_revision:
+        safe_rev = board_revision.replace(".", "_")
+        suffixes = [f"_{safe_rev}"]
+        if board_revision != safe_rev:
+            suffixes.append(f"@{board_revision}")
+        for sfx in suffixes:
+            cands.extend(f"{b}{sfx}.{ext}" for b in bases)
+    return _unique(cands)
+
+
+def _get_shield_file_candidates(
+    resolved_shields: list[tuple[str, str]],
+    board_name: str,
+    board_qualifiers: str,
+    board_revision: str,
+    ext: str,
+) -> list[str]:
+    """Returns candidate `.overlay` or `.conf` paths for resolved shields in CMake order."""
+    if not resolved_shields:
+        return []
+    board_cands = _get_shield_board_candidates(
+        board_name, board_qualifiers, board_revision, ext
+    )
+    candidates: list[str] = []
+    for s_name, s_dir in resolved_shields:
+        candidates.append(os.path.join(s_dir, f"{s_name}.{ext}"))
+        for bc in board_cands:
+            candidates.append(os.path.join(s_dir, "boards", bc))
+        for bc in board_cands:
+            candidates.append(os.path.join(s_dir, "boards", s_name, bc))
+    return _unique(candidates)
+
+
+def get_shield_overlays(
+    resolved_shields: list[tuple[str, str]],
+    board_name: str,
+    board_qualifiers: str,
+    board_revision: str = "",
+    *,
+    tracker=None,
+) -> list[str]:
+    """Returns existing shield `.overlay` files and records all probed candidates."""
+    cands = _get_shield_file_candidates(
+        resolved_shields, board_name, board_qualifiers, board_revision, "overlay"
+    )
+    if tracker is not None and cands:
+        tracker.add(*cands)
+    return [c for c in cands if os.path.exists(c)]
+
+
+def get_shield_confs(
+    resolved_shields: list[tuple[str, str]],
+    board_name: str,
+    board_qualifiers: str,
+    board_revision: str = "",
+    *,
+    tracker=None,
+) -> list[str]:
+    """Returns existing shield `.conf` files and records all probed candidates."""
+    cands = _get_shield_file_candidates(
+        resolved_shields, board_name, board_qualifiers, board_revision, "conf"
+    )
+    if tracker is not None and cands:
+        tracker.add(*cands)
+    return [c for c in cands if os.path.exists(c)]

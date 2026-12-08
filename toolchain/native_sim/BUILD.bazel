@@ -1,13 +1,72 @@
 # SPDX-FileCopyrightText: Copyright 2026 The Pigweed Authors
 # SPDX-License-Identifier: Apache-2.0
 
+load("@bazel_skylib//lib:selects.bzl", "selects")
 load("@rules_cc//cc/toolchains:args.bzl", "cc_args")
 load("@rules_cc//cc/toolchains:feature.bzl", "cc_feature")
+load("@rules_cc//cc/toolchains:feature_constraint.bzl", "cc_feature_constraint")
 load("@rules_cc//cc/toolchains:toolchain.bzl", "cc_toolchain")
 
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
+
+selects.config_setting_group(
+    name = "msan_64bit_enabled",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_64BIT=true",
+        "@pigweed//pw_toolchain/host_clang:msan_enabled",
+    ],
+)
+
+cc_feature_constraint(
+    name = "not_msan",
+    none_of = ["@pigweed//pw_toolchain/host_clang:msan_feature"],
+)
+
+cc_args(
+    name = "asan_define_args",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:c_compile_actions",
+        "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
+    ],
+    args = ["-DCONFIG_ASAN=1"],
+    requires_any_of = ["@pigweed//pw_toolchain/host_clang:asan_feature"],
+)
+
+cc_args(
+    name = "msan_define_args",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:c_compile_actions",
+        "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
+    ],
+    args = ["-DCONFIG_MSAN=1"],
+    requires_any_of = ["@pigweed//pw_toolchain/host_clang:msan_feature"],
+)
+
+cc_args(
+    name = "ubsan_define_args",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:c_compile_actions",
+        "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
+    ],
+    args = ["-DCONFIG_UBSAN=1"],
+    requires_any_of = ["@pigweed//pw_toolchain/host_clang:ubsan_feature"],
+)
+
+cc_args(
+    name = "sanitizer_frame_pointer_args",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:c_compile_actions",
+        "@rules_cc//cc/toolchains/actions:cpp_compile_actions",
+    ],
+    args = ["-fno-omit-frame-pointer"],
+    requires_any_of = [
+        "@pigweed//pw_toolchain/host_clang:asan_feature",
+        "@pigweed//pw_toolchain/host_clang:msan_feature",
+        "@pigweed//pw_toolchain/host_clang:ubsan_feature",
+    ],
+)
 
 cc_args(
     name = "posix_norelro_args",
@@ -58,7 +117,6 @@ cc_args(
     ],
     args = [
         "-Wl,--gc-sections",
-        "-no-pie",
     ] + select({
         "@zephyr_kconfig//:CONFIG_64BIT=true": [
             "-m64",
@@ -67,6 +125,24 @@ cc_args(
             "-m32",
         ],
     }),
+)
+
+cc_args(
+    name = "posix_no_pie_link_flags",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:link_actions",
+    ],
+    args = ["-no-pie"],
+    requires_any_of = [":not_msan"],
+)
+
+cc_args(
+    name = "posix_msan_pie_link_flags",
+    actions = [
+        "@rules_cc//cc/toolchains/actions:link_actions",
+    ],
+    args = ["-pie"],
+    requires_any_of = ["@pigweed//pw_toolchain/host_clang:msan_feature"],
 )
 
 cc_feature(
@@ -84,19 +160,35 @@ cc_toolchain(
         ],
         "//conditions:default": [],
     }) + [
+        "//toolchain/args:debugging",
         "//toolchain/args:reduced_size",
         "//toolchain/args:no_canonical_prefixes",
         ":posix_arch_compile_flags",
         ":posix_arch_link_flags",
+        ":posix_no_pie_link_flags",
+        ":posix_msan_pie_link_flags",
         ":posix_norelro_args",
         "@pigweed//pw_toolchain/host_clang:link_with_lld",
         "//toolchain/args:zephyr_mode_defines",
         "//toolchain/args:zephyr_clang_optimization_flags",
         "//toolchain/args:common_warnings",
+        ":asan_define_args",
+        ":msan_define_args",
+        ":ubsan_define_args",
+        ":sanitizer_frame_pointer_args",
         "//toolchain/args:extra_toolchain_args",
     ],
     enabled_features = select({
         "@zephyr_kconfig//:CONFIG_64BIT=true": [":supports_pic"],
+        "//conditions:default": [],
+    }) + select({
+        "@pigweed//pw_toolchain/host_clang:asan_enabled": ["@pigweed//pw_toolchain/host_clang:asan_feature"],
+        "//conditions:default": [],
+    }) + select({
+        ":msan_64bit_enabled": ["@pigweed//pw_toolchain/host_clang:msan_feature"],
+        "//conditions:default": [],
+    }) + select({
+        "@pigweed//pw_toolchain/host_clang:ubsan_enabled": ["@pigweed//pw_toolchain/host_clang:ubsan_feature"],
         "//conditions:default": [],
     }) + [
         "@pigweed//pw_toolchain/cc/feature:rules_rust_unsupported_feature",
@@ -130,6 +222,9 @@ cc_toolchain(
         "//conditions:default": [],
     }),
     known_features = [
+        "@pigweed//pw_toolchain/host_clang:asan_feature",
+        "@pigweed//pw_toolchain/host_clang:msan_feature",
+        "@pigweed//pw_toolchain/host_clang:ubsan_feature",
         "//toolchain/capability:known_toolchain_types",
         "//toolchain/args:zephyr_warning_suppressions",
         "//toolchain/args/cc:c++98",

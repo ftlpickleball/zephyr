@@ -121,6 +121,17 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "syscall_scan_files",
+    srcs = glob(
+        [
+            "**/*.c",
+            "**/*.h",
+        ],
+        allow_empty = True,
+    ),
+)
+
 cc_library(
     name = "hdrs",
     hdrs = glob(

@@ -323,8 +323,28 @@ def sanitize_host_env(env=None):
     target = os.environ if env is None else env
     for key in list(target.keys()):
         if (
-            key.startswith(("KCONFIG_", "ZEPHYR_", "CONFIG_"))
-            or key in ("PYTHONSTARTUP", "PYTHONUSERBASE")
+            key.startswith((
+                "KCONFIG_",
+                "ZEPHYR_",
+                "CONFIG_",
+                "TOOLCHAIN_",
+                "APP_VERSION_",
+            ))
+            or key in (
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+                "APP_PATCHLEVEL",
+                "APP_TWEAK",
+                "APPVERSION",
+                "KERNELVERSION",
+                "VERSION_MAJOR",
+                "VERSION_MINOR",
+                "PATCHLEVEL",
+                "VERSION_TWEAK",
+                "EXTRAVERSION",
+                "SHIELD",
+                "SHIELD_AS_LIST",
+            )
         ):
             del target[key]
     target["PYTHONDONTWRITEBYTECODE"] = "1"

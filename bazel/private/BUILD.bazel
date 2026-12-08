@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright 2025 The Pigweed Authors
 # SPDX-License-Identifier: Apache-2.0
 
+load("//bazel/private:check_init_priorities_test.bzl", "check_init_priorities_test_suite")
 load("//bazel/private:linker_fragment_test.bzl", "linker_fragment_test_suite")
 load("//bazel/private:repo_rule_python_test.bzl", "repo_rule_python_test_suite")
 load("//bazel/private:sysbuild_test.bzl", "sysbuild_test_suite")
@@ -8,6 +9,8 @@ load("//bazel/private:zephyr_kconfig_gen_values_test.bzl", "zephyr_kconfig_gen_v
 load("//bazel/private:zephyr_transition_test.bzl", "zephyr_transition_test_suite")
 
 exports_files(["zephyr_kconfig_gen_values.bzl"])
+
+check_init_priorities_test_suite()
 
 zephyr_transition_test_suite()
 

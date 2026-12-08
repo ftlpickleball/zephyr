@@ -16,3 +16,8 @@ label_flag(
     name = "mcuboot_hooks",
     build_setting_default = "//:zephyr_unspecified_backend",
 )
+
+label_flag(
+    name = "mcuboot_key",
+    build_setting_default = "@mcuboot//:default_key",
+)

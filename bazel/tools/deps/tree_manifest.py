@@ -59,6 +59,8 @@ _KCONFIG_NAMES = frozenset(
         "BUILD.bazel",
         "board.yml",
         "board.yaml",
+        "shield.yml",
+        "shield.yaml",
         "soc.yml",
         "soc.yaml",
         "archs.yml",
@@ -332,6 +334,8 @@ def zephyr_setup_dirs(workspace_root: str) -> dict[str, list[str]]:
         d = _label_dir(workspace_root, literal, by_name)
         if d is not None:
             dirs.extend(f"{d}/{s}" if d else s for s in _BOARD_ROOT_SUBDIRS)
+            if d == "boards" or d.endswith("/boards"):
+                dirs.append(f"{d}/shields")
     for literal in labels["modules"]:
         d = _label_dir(workspace_root, literal, by_name)
         if d is None:
