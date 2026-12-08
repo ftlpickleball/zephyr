@@ -145,6 +145,37 @@ def discover_board_variants(board_dirs, soc_to_clusters, symbols, tracker):
                         if not b_name:
                             continue
 
+                        board_revisions = list(dict.fromkeys(
+                            discovery_utils.extract_board_revisions(content)
+                            + discovery_utils.extract_board_revisions(board)
+                        ))
+                        rev_dir = os.path.join(bdir, "revisions")
+                        if os.path.isdir(rev_dir):
+                            tracker.add_dir(rev_dir)
+                            for entry in sorted(os.listdir(rev_dir)):
+                                for sfx in ("_defconfig", ".conf", ".overlay"):
+                                    if entry.endswith(sfx) and entry[: -len(sfx)] not in board_revisions:
+                                        board_revisions.append(entry[: -len(sfx)])
+                        else:
+                            tracker.add(rev_dir)
+                        if board_revisions and "CONFIG_BOARD_REVISION" not in symbols:
+                            symbols["CONFIG_BOARD_REVISION"] = "string"
+                        for rn_raw in board_revisions:
+                            rn_upper = kconfig_utils.sanitize_name_for_target(
+                                str(rn_raw).upper()
+                            )
+                            rev_flag_name = f"CONFIG_BOARD_REVISION_{rn_upper}"
+                            if rev_flag_name not in symbols:
+                                symbols[rev_flag_name] = "bool"
+                            board_rev_only = (
+                                "CONFIG_BOARD_"
+                                + kconfig_utils.sanitize_name_for_target(b_name)
+                                + "_"
+                                + rn_upper
+                            )
+                            if board_rev_only not in symbols:
+                                symbols[board_rev_only] = "bool"
+
                         socs = board.get("socs", [])
                         if not isinstance(socs, list):
                             continue
@@ -184,8 +215,10 @@ def discover_board_variants(board_dirs, soc_to_clusters, symbols, tracker):
                             if "CONFIG_BOARD_REVISION" not in symbols:
                                 symbols["CONFIG_BOARD_REVISION"] = "string"
 
-                            for rn_raw in discovery_utils.extract_board_revisions(board):
-                                rn_upper = kconfig_utils.sanitize_name_for_target(rn_raw.upper())
+                            for rn_raw in board_revisions:
+                                rn_upper = kconfig_utils.sanitize_name_for_target(
+                                    str(rn_raw).upper()
+                                )
                                 board_rev_name = (
                                     "CONFIG_BOARD_"
                                     + kconfig_utils.sanitize_name_for_target(b_name)
@@ -318,10 +351,29 @@ def generate_kconfig_scaffolding(
     kconfig_modules = os.path.join(tmp_dir, "Kconfig.modules")
     kconfig_utils.generate_kconfig_modules(zephyr_base, modules, kconfig_modules, tracker=tracker)
 
+    shield_dts_roots = []
+    for container in discovery_utils.get_shield_container_dirs(
+        zephyr_base,
+        oot_dts_roots,
+        modules,
+        include_zephyr_base=True,
+        tracker=tracker,
+    ):
+        discovered_shields, _, _ = discovery_utils.discover_shields_in_dir(
+            container, tracker=tracker
+        )
+        for s_dir in dict.fromkeys(discovered_shields.values()):
+            bindings_dir = os.path.join(s_dir, "dts", "bindings")
+            if os.path.isdir(bindings_dir):
+                shield_dts_roots.append(Path(s_dir))
+            elif tracker is not None:
+                tracker.add(bindings_dir)
+
     dts_roots = (
         [Path(zephyr_base)]
         + [Path(m) for m in modules]
         + [Path(r) for r in oot_dts_roots]
+        + shield_dts_roots
     )
     kconfig_dts = os.path.join(tmp_dir, "Kconfig.dts")
     binding_files = kconfig_utils.generate_kconfig_dts(
@@ -335,11 +387,27 @@ def generate_kconfig_scaffolding(
         "Kconfig.defconfig",
         "Kconfig.board",
         "Kconfig.sysbuild.modules",
-        "Kconfig.shield",
-        "Kconfig.shield.defconfig",
     ]:
         with open(os.path.join(tmp_dir, f_name), "w") as f:
             f.write("# Dummy\n")
+
+    oot_kconfig_shields, oot_kconfig_defconfigs = (
+        discovery_utils.discover_oot_shield_kconfigs(
+            zephyr_base, oot_dts_roots, modules, tracker=tracker
+        )
+    )
+    with open(os.path.join(tmp_dir, "Kconfig.shield"), "w") as f:
+        if oot_kconfig_shields:
+            for ks in oot_kconfig_shields:
+                f.write(f'osource "{ks}"\n')
+        else:
+            f.write("# Empty shield Kconfig\n")
+    with open(os.path.join(tmp_dir, "Kconfig.shield.defconfig"), "w") as f:
+        if oot_kconfig_defconfigs:
+            for kd in oot_kconfig_defconfigs:
+                f.write(f'osource "{kd}"\n')
+        else:
+            f.write("# Empty shield defconfig\n")
 
     return binding_files
 
@@ -946,7 +1014,7 @@ def main():
         # 4. Fallback: Scan files for dynamic symbols and BUILD/.bzl references
         scan_files_for_dynamic_symbols(
             zephyr_base,
-            args.board_dirs,
+            list(args.board_dirs) + list(args.oot_dts_roots),
             args.modules,
             symbols,
             symbol_settings,

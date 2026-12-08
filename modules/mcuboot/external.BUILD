@@ -50,9 +50,11 @@ py_binary(
 # ------------------------------------------------------------------------------
 # MCUboot Signing Key & Public Key Code Generation
 # ------------------------------------------------------------------------------
+# NOTE: Pass `--@zephyr//modules/mcuboot:mcuboot_key=//path:key.pem` when
+# overriding keys on the CLI so both MCUboot and signed app packagers match.
 label_flag(
     name = "mcuboot_key",
-    build_setting_default = ":default_key",
+    build_setting_default = "@zephyr//modules/mcuboot:mcuboot_key",
 )
 
 filegroup(
@@ -258,6 +260,9 @@ zephyr_cc_library(
         "boot/zephyr/watchdog.c",
     ] + select({
         "@zephyr_kconfig//:CONFIG_BOOT_SHARE_BACKEND_RETENTION=true": ["boot/zephyr/shared_data.c"],
+        "//conditions:default": [],
+    }) + select({
+        "@zephyr_kconfig//:CONFIG_MCUBOOT_BOOT_BANNER=true": ["boot/zephyr/kernel/banner.c"],
         "//conditions:default": [],
     }) + select({
         "@zephyr_kconfig//:CONFIG_SINGLE_APPLICATION_SLOT_RAM_LOAD=true": [

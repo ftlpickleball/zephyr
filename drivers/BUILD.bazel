@@ -481,6 +481,16 @@ filegroup(
     ],
 )
 
+filegroup(
+    name = "syscall_scan_files",
+    srcs = glob(
+        ["**/*.h"],
+        allow_empty = True,
+    ) + [
+        "//drivers/modem:syscall_scan_files",
+    ],
+)
+
 zephyr_linker_fragment(
     name = "linker_fragments",
     deps = select({

@@ -302,8 +302,14 @@ cc_args(
         "-Wno-error=unused-function",
         "-Wno-error=unused-variable",
     ] + select({
-        # Clang-only; GCC notes it as unrecognized on any TU that warns.
-        "//toolchain:compiler_is_clang": ["-Wno-vla-cxx-extension"],
+        # Clang-only; GCC notes these as unrecognized on any TU that warns.
+        "//toolchain:compiler_is_clang": [
+            "-Wno-gnu",
+            "-Wno-initializer-overrides",
+            "-Wno-section",
+            "-Wno-self-assign",
+            "-Wno-vla-cxx-extension",
+        ],
         "//conditions:default": [],
     }),
 )
@@ -432,8 +438,7 @@ cc_args(
 # zephyr_app_main when compiling the app sources, as the native
 # simulator code defines a main() which sets up the simulator. That
 # then calls zephyr_app_main(). This along with
-# boards/native/native_sim/main_shim.cc allows the binary to be built
-# and to run.
+# arch/posix/main_shim.cc allows the binary to be built and to run.
 cc_feature(
     name = "zephyr_app_main",
     args = [":zephyr_app_main_args"],

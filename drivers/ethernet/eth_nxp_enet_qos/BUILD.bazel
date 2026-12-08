@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:cc.bzl", "zephyr_cc_library")
+
+package(default_visibility = ["//:__subpackages__"])
+
+zephyr_cc_library(
+    name = "eth_nxp_enet_qos",
+    srcs = select({
+        "//conditions:default": [],
+        "@zephyr_kconfig//:CONFIG_ETH_NXP_ENET_QOS=true": [
+            "eth_nxp_enet_qos.c",
+        ],
+    }) + select({
+        "//conditions:default": [],
+        "@zephyr_kconfig//:CONFIG_ETH_NXP_ENET_QOS_MAC=true": [
+            "eth_nxp_enet_qos_mac.c",
+        ],
+    }),
+    hdrs = glob(
+        ["*.h"],
+        allow_empty = True,
+    ),
+    deps = [
+        "//drivers/ethernet:hdrs",
+        "//subsys/net/l2:hdrs",
+    ],
+)

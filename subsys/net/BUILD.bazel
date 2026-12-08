@@ -85,3 +85,14 @@ zephyr_cc_library(
         "//subsys/net/conn_mgr",
     ],
 )
+
+filegroup(
+    name = "syscall_scan_files",
+    srcs = glob(
+        ["**/*.h"],
+        allow_empty = True,
+    ) + [
+        "//subsys/net/lib/sockets:syscall_scan_files",
+        "//subsys/net/lib/websocket:syscall_scan_files",
+    ],
+)

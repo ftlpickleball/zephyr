@@ -1291,7 +1291,7 @@ class TestKconfigGenValues(unittest.TestCase):
             "BOOTLOADER_MCUBOOT": "y",
             "MCUBOOT_MODE_RAM_LOAD": "y",
             "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT": "n",
-            "MCUBOOT_RAMLOAD_ALLOW_XIP": "y",
+            "MCUBOOT_RAM_LOAD_ALLOW_XIP": "y",
         })
         lines = kconfig_gen_values.translate_sysbuild_kconfig_to_domain(sb_kconf, "MAIN")
         self.assertIn("CONFIG_BOOTLOADER_MCUBOOT=y", lines)
@@ -1299,11 +1299,11 @@ class TestKconfigGenValues(unittest.TestCase):
         self.assertNotIn("CONFIG_MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT=y", lines)
         self.assertNotIn("# CONFIG_XIP is not set", lines)
 
-        # When MCUBOOT_RAMLOAD_ALLOW_XIP is n, XIP is disabled
+        # When MCUBOOT_RAM_LOAD_ALLOW_XIP is n, XIP is disabled
         sb_kconf_no_xip = self._make_sb_kconf({
             "BOOTLOADER_MCUBOOT": "y",
             "MCUBOOT_MODE_RAM_LOAD": "y",
-            "MCUBOOT_RAMLOAD_ALLOW_XIP": "n",
+            "MCUBOOT_RAM_LOAD_ALLOW_XIP": "n",
         })
         lines_no_xip = kconfig_gen_values.translate_sysbuild_kconfig_to_domain(sb_kconf_no_xip, "MAIN")
         self.assertIn("# CONFIG_XIP is not set", lines_no_xip)
@@ -1465,6 +1465,1244 @@ class TestKconfigGenValues(unittest.TestCase):
             )
 
         self.assertIsNone(forced_path)
+
+    def test_setup_environment_toolchain_variant_compiler_llvm_and_gcc(self):
+        board_dir = str(self.zephyr_base / "boards" / "arm" / "nrf52840dk")
+        output_dir = os.path.join(self.test_dir, "out_tc")
+
+        args_llvm = MagicMock()
+        args_llvm.board = "nrf52840dk"
+        args_llvm.app_dir = self.test_dir
+        args_llvm.toolchain_variant = "llvm"
+        args_llvm.modules = []
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_llvm,
+                str(self.zephyr_base),
+                output_dir,
+                board_dir,
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "zephyr")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "llvm")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_LIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"))
+
+        args_gcc = MagicMock()
+        args_gcc.board = "nrf52840dk"
+        args_gcc.app_dir = self.test_dir
+        args_gcc.toolchain_variant = "gcc"
+        args_gcc.modules = []
+
+        with patch.dict(
+            os.environ,
+            {"TOOLCHAIN_VARIANT_COMPILER": "llvm", "TOOLCHAIN_HAS_LIBCXX": "y"},
+            clear=False,
+        ):
+            kconfig_gen_values.setup_environment(
+                args_gcc,
+                str(self.zephyr_base),
+                output_dir,
+                board_dir,
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "zephyr")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_LIBCXX"))
+
+        args_host = MagicMock()
+        args_host.board = "native_sim"
+        args_host.app_dir = self.test_dir
+        args_host.toolchain_variant = ""
+        args_host.modules = []
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_host,
+                str(self.zephyr_base),
+                output_dir,
+                str(self.zephyr_base / "boards" / "native" / "native_sim"),
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("ZEPHYR_TOOLCHAIN_VARIANT"), "host")
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_GLIBCXX"), "y")
+            self.assertIsNone(os.environ.get("TOOLCHAIN_HAS_LIBCXX"))
+
+    def test_detect_pre_dt_board_compiler_elseif_else_and_leading_slash(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, "pre_dt_board.cmake").write_text(
+                'if(BOARD_QUALIFIERS MATCHES "^/soc_a/cm85")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "llvm")\n'
+                'elseif(BOARD_QUALIFIERS MATCHES "/dsp")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "xt-clang")\n'
+                'elseif(NOT BOARD_QUALIFIERS MATCHES "/m0")\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "clang")\n'
+                'else()\n'
+                '  set(TOOLCHAIN_VARIANT_COMPILER "gnu")\n'
+                'endif()\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/cm85"),
+                "llvm",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/dsp5"),
+                "xt-clang",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/cm52"),
+                "clang",
+            )
+            self.assertEqual(
+                kconfig_gen_values._detect_pre_dt_board_compiler(tmpdir, "soc_a/m0"),
+                "gnu",
+            )
+
+    def test_setup_environment_pre_dt_board_cmake_fallback(self):
+        board_dir = self.zephyr_base / "boards" / "arm" / "custom_dk"
+        board_dir.mkdir(parents=True, exist_ok=True)
+        (board_dir / "pre_dt_board.cmake").write_text(
+            'if(BOARD_QUALIFIERS MATCHES "cm85|cm52" AND NOT DEFINED ENV{ZEPHYR_TOOLCHAIN_VARIANT})\n'
+            '  set(TOOLCHAIN_VARIANT_COMPILER "llvm" CACHE STRING "compiler")\n'
+            "endif()\n"
+        )
+        output_dir = os.path.join(self.test_dir, "out_predt")
+
+        args_cm85 = MagicMock()
+        args_cm85.board = "custom_dk/soc_a/cm85"
+        args_cm85.app_dir = self.test_dir
+        args_cm85.toolchain_variant = ""
+        args_cm85.modules = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_cm85,
+                str(self.zephyr_base),
+                output_dir,
+                str(board_dir),
+                tracker=tracker,
+            )
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "llvm")
+            self.assertEqual(os.environ.get("TOOLCHAIN_HAS_LIBCXX"), "y")
+        self.assertIn(os.path.realpath(str(board_dir / "pre_dt_board.cmake")), tracker.files)
+
+        args_dsp = MagicMock()
+        args_dsp.board = "custom_dk/soc_a/dsp0"
+        args_dsp.app_dir = self.test_dir
+        args_dsp.toolchain_variant = ""
+        args_dsp.modules = []
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args_dsp,
+                str(self.zephyr_base),
+                output_dir,
+                str(board_dir),
+                tracker=kconfig_utils.InputRecorder(),
+            )
+            self.assertEqual(os.environ.get("TOOLCHAIN_VARIANT_COMPILER"), "gnu")
+
+    def test_generate_sysbuild_forced_config_companion_excludes_main_mcuboot(self):
+        sysbuild_dir = self.zephyr_base / "share" / "sysbuild"
+        sysbuild_dir.mkdir(parents=True, exist_ok=True)
+        (sysbuild_dir / "Kconfig").write_text("# dummy sysbuild Kconfig\n")
+
+        board_dir = self.zephyr_base / "boards" / "arm" / "nrf52840dk"
+        parent_app_dir = os.path.join(self.test_dir, "main_cm85_app")
+        companion_app_dir = os.path.join(self.test_dir, "companion_cm52_app")
+        os.makedirs(parent_app_dir)
+        os.makedirs(companion_app_dir)
+        Path(os.path.join(parent_app_dir, "sysbuild.yml")).write_text(
+            'helpers:\n  mcuboot:\n    target: "@mcuboot//:mcuboot"\n'
+            '  cm52:\n    target: "//companion_cm52_app"\n'
+        )
+        output_dir = os.path.join(self.test_dir, "out_companion")
+        os.makedirs(output_dir)
+
+        sb_kconf = self._make_sb_kconf({
+            "BOOTLOADER_MCUBOOT": "y",
+            "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT": "y",
+            "COMPILER_WARNINGS_AS_ERRORS": "y",
+        })
+        sb_kconf.srctree = str(self.zephyr_base)
+        sb_kconf.kconfig_filenames = [str(sysbuild_dir / "Kconfig")]
+        self.kconfig_mock.Kconfig.return_value = sb_kconf
+
+        args = MagicMock()
+        args.app_dir = companion_app_dir
+        args.sysbuild_app_dir = parent_app_dir
+        args.app_name = "companion_cm52_app"
+        args.forced_conf_fragments = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(
+            os.environ,
+            {"BOARD": "nrf52840dk", "BOARD_QUALIFIERS": "", "BOARD_REVISION": ""},
+        ):
+            forced_path = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                args,
+                output_dir,
+                str(board_dir),
+                tracker=tracker,
+            )
+
+        self.assertIsNotNone(forced_path)
+        content = Path(forced_path).read_text()
+        self.assertIn("CONFIG_COMPILER_WARNINGS_AS_ERRORS=y", content)
+        self.assertNotIn("CONFIG_BOOTLOADER_MCUBOOT", content)
+        self.assertNotIn("CONFIG_MCUBOOT_BOOTLOADER_MODE", content)
+
+    def test_external_mcuboot_discovers_board_and_sysbuild_overrides_in_order(self):
+        board_dir = os.path.join(self.test_dir, "custom_dk")
+        mcuboot_dir = os.path.join(
+            self.test_dir, "external", "mcuboot+", "boot", "zephyr"
+        )
+        parent_app_dir = os.path.join(self.test_dir, "parent_app")
+        os.makedirs(board_dir)
+        os.makedirs(mcuboot_dir)
+        os.makedirs(os.path.join(parent_app_dir, "sysbuild"))
+
+        board_defconfig = os.path.join(board_dir, "custom_dk_defconfig")
+        mcuboot_prj = os.path.join(mcuboot_dir, "prj.conf")
+        board_mcuboot_conf = os.path.join(board_dir, "mcuboot.conf")
+        sb_mcuboot_conf = os.path.join(parent_app_dir, "sysbuild", "mcuboot.conf")
+        board_mcuboot_ov = os.path.join(board_dir, "mcuboot.overlay")
+        sb_mcuboot_ov = os.path.join(parent_app_dir, "sysbuild", "mcuboot.overlay")
+
+        for p in (
+            board_defconfig,
+            mcuboot_prj,
+            board_mcuboot_conf,
+            sb_mcuboot_conf,
+            board_mcuboot_ov,
+            sb_mcuboot_ov,
+        ):
+            Path(p).write_text("")
+
+        args = MagicMock()
+        args.zephyr_base = str(self.zephyr_base)
+        args.app_dir = mcuboot_dir
+        args.sysbuild_app_dir = parent_app_dir
+        args.app_name = "zephyr_project"
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(
+            os.environ,
+            {
+                "BOARD": "custom_dk",
+                "BOARD_QUALIFIERS": "soc_a/cm85",
+                "BOARD_REVISION": "revC",
+            },
+        ):
+            confs = kconfig_gen_values.get_conf_files(
+                args, board_dir, tracker=tracker
+            )
+            overlays = kconfig_gen_values.discover_overlays(
+                mcuboot_dir,
+                "custom_dk",
+                "soc_a/cm85",
+                "revC",
+                board_dir,
+                "zephyr_project",
+                tracker=tracker,
+                sysbuild_app_dir=parent_app_dir,
+                zephyr_base=str(self.zephyr_base),
+            )
+
+        self.assertEqual(
+            confs,
+            [board_defconfig, mcuboot_prj, board_mcuboot_conf, sb_mcuboot_conf],
+        )
+        self.assertEqual(overlays, [board_mcuboot_ov, sb_mcuboot_ov])
+
+    def test_board_revision_kconfig_and_dts_cpp_define_from_default_yaml(self):
+        board_dir = os.path.join(self.test_dir, "custom_dk_rev")
+        app_dir = os.path.join(self.test_dir, "app_rev")
+        out_dir = os.path.join(self.test_dir, "out_rev")
+        os.makedirs(board_dir)
+        os.makedirs(app_dir)
+        Path(board_dir, "board.yml").write_text(
+            "boards:\n"
+            "  - name: custom_dk\n"
+            "    revision:\n"
+            "      format: custom\n"
+            "      default: revC\n"
+            "      revisions:\n"
+            "        - name: revA\n"
+            "        - name: revC\n"
+        )
+        Path(board_dir, "custom_dk.dts").write_text(
+            '/dts-v1/;\n/ {\n#ifdef BOARD_REVISION_REVC\n    rev_c_node {};\n#endif\n};\n'
+        )
+        (self.zephyr_base / "soc" / "nordic" / "nrf52" / "soc.yml").touch()
+
+        args = MagicMock()
+        args.board = "custom_dk/soc_a/cm85"
+        args.app_dir = app_dir
+        args.sysbuild_app_dir = None
+        args.app_name = "app_rev"
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.oot_dts_roots = []
+        args.dtc_overlays = []
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args, str(self.zephyr_base), out_dir, board_dir, tracker=tracker
+            )
+            self.assertEqual(os.environ.get("BOARD_REVISION"), "revC")
+            kconfig_gen_values.generate_kconfig_aggregations(
+                str(self.zephyr_base), args, out_dir, board_dir, tracker=tracker
+            )
+            boards_kconf = Path(out_dir, "boards", "Kconfig").read_text()
+            self.assertIn("config BOARD_REVISION_REVC\n\tdef_bool y\n", boards_kconf)
+
+            with patch.dict(sys.modules):
+                for name in [
+                    n for n in sys.modules if n == "pcpp" or n.startswith("pcpp.")
+                ]:
+                    del sys.modules[name]
+                try:
+                    import pcpp.pcmd  # noqa: F401
+                except ImportError:
+                    self.skipTest("pcpp is not available")
+                merged_dts, _ = kconfig_gen_values.preprocess_dts(
+                    args,
+                    str(self.zephyr_base),
+                    out_dir,
+                    board_dir,
+                    tracker=tracker,
+                )
+            self.assertIn("rev_c_node", Path(merged_dts).read_text())
+
+    def test_get_k_heap_mem_pool_size_and_zvfs_open_size(self):
+        def make_sym(name, val):
+            s = MagicMock()
+            s.name = name
+            s.str_value = str(val)
+            s.nodes = [MagicMock()]
+            return s
+
+        kconf = MagicMock()
+        syms = {
+            "KERNEL_MEM_POOL": make_sym("KERNEL_MEM_POOL", "y"),
+            "HEAP_MEM_POOL_SIZE": make_sym("HEAP_MEM_POOL_SIZE", "256"),
+            "HEAP_MEM_POOL_ADD_SIZE_ACPI": make_sym(
+                "HEAP_MEM_POOL_ADD_SIZE_ACPI", "512"
+            ),
+            "HEAP_MEM_POOL_ADD_SIZE_NET": make_sym(
+                "HEAP_MEM_POOL_ADD_SIZE_NET", "1024"
+            ),
+            "ZVFS": make_sym("ZVFS", "y"),
+            "ZVFS_OPEN_MAX": make_sym("ZVFS_OPEN_MAX", "4"),
+            "ZVFS_OPEN_ADD_SIZE_POSIX": make_sym(
+                "ZVFS_OPEN_ADD_SIZE_POSIX", "8"
+            ),
+        }
+        kconf.syms = syms
+        kconf.unique_defined_syms = list(syms.values())
+
+        # Sums HEAP_MEM_POOL_ADD_SIZE_* (512 + 1024 = 1536) > HEAP_MEM_POOL_SIZE (256)
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 1536)
+        self.assertEqual(kconfig_gen_values._get_zvfs_open_size(kconf), 8)
+
+        # HEAP_MEM_POOL_IGNORE_MIN forces HEAP_MEM_POOL_SIZE even when smaller
+        syms["HEAP_MEM_POOL_IGNORE_MIN"] = make_sym(
+            "HEAP_MEM_POOL_IGNORE_MIN", "y"
+        )
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 256)
+
+        # Larger explicit HEAP_MEM_POOL_SIZE wins when IGNORE_MIN is off
+        syms["HEAP_MEM_POOL_IGNORE_MIN"] = make_sym(
+            "HEAP_MEM_POOL_IGNORE_MIN", "n"
+        )
+        syms["HEAP_MEM_POOL_SIZE"] = make_sym("HEAP_MEM_POOL_SIZE", "4096")
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 4096)
+
+        # KERNEL_MEM_POOL=n emits 0 so #if (K_HEAP_MEM_POOL_SIZE > 0) stays -Wundef clean
+        syms["KERNEL_MEM_POOL"] = make_sym("KERNEL_MEM_POOL", "n")
+        self.assertEqual(kconfig_gen_values._get_k_heap_mem_pool_size(kconf), 0)
+
+    def test_app_version_env_vars_and_header_generation(self):
+        (self.zephyr_base / "VERSION").write_text(
+            "VERSION_MAJOR = 4\nVERSION_MINOR = 4\nPATCHLEVEL = 2\n"
+            "VERSION_TWEAK = 0\nEXTRAVERSION =\n"
+        )
+        (self.zephyr_base / "version.h.in").write_text(
+            "#ifndef _@VERSION_TYPE@_VERSION_H_\n"
+            "#define _@VERSION_TYPE@_VERSION_H_\n"
+            "#cmakedefine ZEPHYR_VERSION_CODE @ZEPHYR_VERSION_CODE@\n"
+            "#define @VERSION_TYPE@VERSION @@VERSION_TYPE@VERSION@\n"
+            "#define @VERSION_TYPE@_VERSION_MAJOR @@VERSION_TYPE@_VERSION_MAJOR@\n"
+            "#define @VERSION_TYPE@_EXTRAVERSION @@VERSION_TYPE@_VERSION_EXTRA@\n"
+            '#define @VERSION_TYPE@_VERSION_STRING "@@VERSION_TYPE@_VERSION_STRING@"\n'
+            '#define @VERSION_TYPE@_VERSION_EXTENDED_STRING "@@VERSION_TYPE@_VERSION_EXTENDED_STRING@"\n'
+            '#define @VERSION_TYPE@_VERSION_TWEAK_STRING "@@VERSION_TYPE@_VERSION_TWEAK_STRING@"\n'
+            "#define @BUILD_VERSION_NAME@ @@BUILD_VERSION_NAME@@\n"
+            "#endif\n"
+        )
+
+        # Test module-root VERSION fallback for @mcuboot (boot/zephyr)
+        mcuboot_root = Path(self.test_dir) / "external" / "mcuboot+"
+        mcuboot_app = mcuboot_root / "boot" / "zephyr"
+        mcuboot_app.mkdir(parents=True)
+        (mcuboot_root / "VERSION").write_text(
+            "VERSION_MAJOR = 2\nVERSION_MINOR = 4\nPATCHLEVEL = 0\n"
+            "VERSION_TWEAK = 99\nEXTRAVERSION = rc1\n"
+        )
+
+        out_dir = os.path.join(self.test_dir, "out_app_ver")
+        board_dir = str(self.zephyr_base / "boards" / "arm" / "nrf52840dk")
+        args = MagicMock()
+        args.board = "nrf52840dk"
+        args.app_dir = str(mcuboot_app)
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.parent_platform = "//platforms:test"
+        args.kconfig_symbols_file = None
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args, str(self.zephyr_base), out_dir, board_dir, tracker=tracker
+            )
+            self.assertEqual(os.environ.get("KERNELVERSION"), "0x4040200")
+            self.assertEqual(os.environ.get("VERSION_MAJOR"), "2")
+            self.assertEqual(os.environ.get("APP_VERSION_MAJOR"), "2")
+            self.assertEqual(os.environ.get("APP_VERSION_MINOR"), "4")
+            self.assertEqual(os.environ.get("APP_PATCHLEVEL"), "0")
+            self.assertEqual(os.environ.get("APP_TWEAK"), "99")
+            self.assertEqual(os.environ.get("APP_VERSION_STRING"), "2.4.0-rc1")
+            self.assertEqual(
+                os.environ.get("APP_VERSION_EXTENDED_STRING"), "2.4.0-rc1+99"
+            )
+            self.assertEqual(
+                os.environ.get("APP_VERSION_TWEAK_STRING"), "2.4.0+99"
+            )
+            self.assertEqual(os.environ.get("APPVERSION"), "2.4.0-rc1")
+
+        hdr_path = kconfig_gen_values.generate_app_version_header(
+            str(self.zephyr_base), str(mcuboot_app), out_dir, tracker=tracker
+        )
+        self.assertIsNotNone(hdr_path)
+        hdr = Path(hdr_path).read_text()
+        self.assertIn("/* #undef ZEPHYR_VERSION_CODE */", hdr)
+        self.assertIn("#define APP_EXTRAVERSION rc1", hdr)
+        self.assertIn('#define APP_VERSION_STRING "2.4.0-rc1"', hdr)
+        self.assertIn('#define APP_VERSION_EXTENDED_STRING "2.4.0-rc1+99"', hdr)
+        self.assertIn('#define APP_VERSION_TWEAK_STRING "2.4.0+99"', hdr)
+        self.assertIn("#define APP_BUILD_VERSION v2.4.0-rc1", hdr)
+        self.assertNotIn("@", hdr)
+
+        # Kernel version rendering with empty EXTRAVERSION followed by another key
+        (self.zephyr_base / "VERSION").write_text(
+            "VERSION_MAJOR = 4\nVERSION_MINOR = 4\nPATCHLEVEL = 2\n"
+            "EXTRAVERSION =\nVERSION_TWEAK = 0\n"
+        )
+        kparsed = kconfig_gen_values._parse_zephyr_version_file(
+            str(self.zephyr_base / "VERSION")
+        )
+        self.assertEqual(kparsed["extra"], "")
+        self.assertEqual(kparsed["tweak"], 0)
+        khdr = kconfig_gen_values._render_version_header(
+            (self.zephyr_base / "version.h.in").read_text(), kparsed, "KERNEL"
+        )
+        self.assertIn("#define ZEPHYR_VERSION_CODE 263170", khdr)
+        self.assertIn("#define KERNEL_EXTRAVERSION ", khdr)
+        self.assertIn('#define KERNEL_VERSION_STRING "4.4.2"', khdr)
+        self.assertIn('#define KERNEL_VERSION_TWEAK_STRING "4.4.2+0"', khdr)
+        self.assertIn("#define BUILD_VERSION v4.4.2", khdr)
+        self.assertNotIn("@", khdr)
+
+    def test_shields_env_kconfig_dts_overlays_and_conf_precedence(self):
+        board_dir = Path(self.test_dir) / "boards" / "vendor" / "custom_dk"
+        board_dir.mkdir(parents=True)
+        (board_dir / "custom_dk_soc_a_cm85.dts").write_text(
+            "/dts-v1/;\n/ { board_node {}; };\n"
+        )
+        (board_dir / "custom_dk_defconfig").write_text("CONFIG_BOARD_BASE=y\n")
+
+        # In-tree multi-shield directory (waveshare_dsi_lcd)
+        ws_dir = self.zephyr_base / "boards" / "shields" / "waveshare_dsi_lcd"
+        (ws_dir / "boards" / "waveshare_13_3inch_dsi_lcd").mkdir(parents=True)
+        (ws_dir / "shield.yml").write_text(
+            "shields:\n"
+            "  - name: waveshare_7inch_dsi_lcd_c\n"
+            "  - name: waveshare_13_3inch_dsi_lcd\n"
+        )
+        (ws_dir / "Kconfig.shield").write_text(
+            "config SHIELD_WAVESHARE_13_3INCH_DSI_LCD\n"
+            "\tdef_bool $(shields_list_contains,waveshare_13_3inch_dsi_lcd)\n"
+        )
+        (ws_dir / "waveshare_13_3inch_dsi_lcd.overlay").write_text(
+            "/ { ws_panel_node {}; };\n"
+        )
+        (
+            ws_dir
+            / "boards"
+            / "waveshare_13_3inch_dsi_lcd"
+            / "custom_dk_soc_a_cm85.overlay"
+        ).write_text("/ { ws_board_node {}; };\n")
+
+        # Out-of-tree shield directory (ext_m2_wifi_bt) with custom bindings + conf
+        oot_root = Path(self.test_dir) / "oot_board_root"
+        m2_dir = oot_root / "boards" / "shields" / "ext_m2_wifi_bt"
+        (m2_dir / "boards" / "ext_m2_wifi").mkdir(parents=True)
+        (m2_dir / "dts" / "bindings").mkdir(parents=True)
+        (m2_dir / "include").mkdir(parents=True)
+        (m2_dir / "include" / "m2_pins.h").write_text("#define M2_PIN 7\n")
+        (m2_dir / "shield.yml").write_text("shields:\n  - name: ext_m2_wifi\n")
+        (m2_dir / "Kconfig.shield").write_text(
+            "config SHIELD_EXT_M2_WIFI\n"
+            "\tdef_bool $(shields_list_contains,ext_m2_wifi)\n"
+        )
+        (m2_dir / "Kconfig.defconfig").write_text(
+            "if SHIELD_EXT_M2_WIFI\nconfig WIFI_EXT\n\tdefault y\nendif\n"
+        )
+        (m2_dir / "ext_m2_wifi.overlay").write_text(
+            '#include <m2_pins.h>\n/ { m2_node { pin = <M2_PIN>; }; };\n'
+        )
+        (m2_dir / "boards" / "ext_m2_wifi" / "custom_dk_soc_a_cm85.overlay").write_text(
+            "/ { m2_board_node {}; };\n"
+        )
+        m2_conf = m2_dir / "ext_m2_wifi.conf"
+        m2_board_conf = (
+            m2_dir / "boards" / "ext_m2_wifi" / "custom_dk_soc_a_cm85.conf"
+        )
+        m2_conf.write_text("CONFIG_WIFI=y\n")
+        m2_board_conf.write_text("CONFIG_BT=y\n")
+
+        app_dir = Path(self.test_dir) / "shield_app"
+        (app_dir / "boards").mkdir(parents=True)
+        app_prj = app_dir / "prj.conf"
+        app_board_conf = app_dir / "boards" / "custom_dk_soc_a_cm85.conf"
+        app_overlay = app_dir / "app.overlay"
+        app_prj.write_text("CONFIG_MAIN_STACK_SIZE=2048\n")
+        app_board_conf.write_text("CONFIG_MAIN_STACK_SIZE=4096\n")
+        app_overlay.write_text("/ { app_fallback_node {}; };\n")
+
+        (self.zephyr_base / "soc" / "nordic" / "nrf52" / "soc.yml").touch()
+        (self.zephyr_base / "dts" / "bindings").mkdir(parents=True, exist_ok=True)
+        kconfig_dts = Path(self.test_dir) / "Kconfig.dts"
+        kconfig_dts.write_text("# cached\n")
+
+        out_dir = Path(self.test_dir) / "out_shields"
+        args = MagicMock()
+        args.zephyr_base = str(self.zephyr_base)
+        args.board = "custom_dk/soc_a/cm85"
+        args.app_dir = str(app_dir)
+        args.sysbuild_app_dir = None
+        args.app_name = "shield_app"
+        args.toolchain_variant = "llvm"
+        args.modules = []
+        args.oot_dts_roots = [str(oot_root), str(self.zephyr_base / "boards")]
+        args.dtc_overlays = []
+        args.shields = ["waveshare_13_3inch_dsi_lcd", "ext_m2_wifi"]
+        args.kconfig_dts_file = str(kconfig_dts)
+        tracker = kconfig_utils.InputRecorder()
+
+        with patch.dict(os.environ, {"SHIELD": "stale_host"}, clear=False):
+            kconfig_gen_values.setup_environment(
+                args,
+                str(self.zephyr_base),
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+            self.assertNotIn("SHIELD", os.environ)
+            self.assertEqual(
+                os.environ.get("SHIELD_AS_LIST"),
+                "waveshare_13_3inch_dsi_lcd;ext_m2_wifi",
+            )
+
+            kconfig_gen_values.generate_kconfig_aggregations(
+                str(self.zephyr_base),
+                args,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+            kshield_txt = (out_dir / "Kconfig.shield").read_text()
+            kdef_txt = (out_dir / "Kconfig.shield.defconfig").read_text()
+            self.assertIn(str((m2_dir / "Kconfig.shield").resolve()), kshield_txt)
+            self.assertNotIn("waveshare_dsi_lcd", kshield_txt)
+            self.assertIn(str((m2_dir / "Kconfig.defconfig").resolve()), kdef_txt)
+
+            confs = kconfig_gen_values.get_conf_files(
+                args, str(board_dir), tracker=tracker
+            )
+            self.assertEqual(
+                confs,
+                [
+                    str(board_dir / "custom_dk_defconfig"),
+                    str(app_prj),
+                    str(app_board_conf),
+                    str(m2_conf.resolve()),
+                    str(m2_board_conf.resolve()),
+                ],
+            )
+
+            with patch.dict(sys.modules):
+                for name in [
+                    n for n in sys.modules if n == "pcpp" or n.startswith("pcpp.")
+                ]:
+                    del sys.modules[name]
+                try:
+                    import pcpp.pcmd  # noqa: F401
+                except ImportError:
+                    self.skipTest("pcpp is not available")
+                merged_dts, dts_roots = kconfig_gen_values.preprocess_dts(
+                    args,
+                    str(self.zephyr_base),
+                    str(out_dir),
+                    str(board_dir),
+                    tracker=tracker,
+                )
+
+            merged = Path(merged_dts).read_text()
+            # Verify exact merge order: board -> waveshare -> waveshare/board -> m2 -> m2/board -> app.overlay
+            positions = [
+                merged.index("board_node"),
+                merged.index("ws_panel_node"),
+                merged.index("ws_board_node"),
+                merged.index("m2_node"),
+                merged.index("pin = <7>"),
+                merged.index("m2_board_node"),
+                merged.index("app_fallback_node"),
+            ]
+            self.assertEqual(positions, sorted(positions))
+            self.assertIn(m2_dir.resolve(), [p.resolve() for p in dts_roots])
+            # Custom shield bindings directory prevents reusing global Kconfig.dts
+            self.assertFalse(
+                kconfig_gen_values._can_reuse_kconfig_dts(
+                    args,
+                    str(self.zephyr_base),
+                    str(board_dir),
+                    extra_roots=dts_roots,
+                )
+            )
+
+    def test_helper_name_arg_and_shared_app_dir_child_domain(self):
+        app_dir = Path(self.test_dir) / "shared_pkg_app"
+        app_dir.mkdir()
+        (app_dir / "sysbuild.conf").write_text("SB_CONFIG_BOOTLOADER_MCUBOOT=y\n")
+        board_dir = self.zephyr_base / "boards" / "arm" / "nrf52840dk"
+
+        with patch(
+            "sys.argv",
+            [
+                "kconfig_gen_values.py",
+                "--zephyr-base",
+                str(self.zephyr_base),
+                "--app-dir",
+                str(app_dir),
+                "--board",
+                "nrf52840dk",
+                "--board-dir",
+                str(board_dir),
+                "--parent-platform",
+                "//platforms:test",
+                "--output-dir",
+                os.path.join(self.test_dir, "out_helper"),
+                "--sysbuild-app-dir",
+                str(app_dir),
+                "--helper-name",
+                "cm52",
+            ],
+        ):
+            parsed = kconfig_gen_values.parse_args()
+        self.assertEqual(parsed.helper_name, "cm52")
+
+        # Parent and helper share app_dir: child domain only when helper_name is set
+        self.assertFalse(
+            kconfig_gen_values._is_sysbuild_child_domain(str(app_dir), str(app_dir), "")
+        )
+        self.assertTrue(
+            kconfig_gen_values._is_sysbuild_child_domain(
+                str(app_dir), str(app_dir), "cm52"
+            )
+        )
+        self.assertEqual(
+            kconfig_gen_values._resolve_effective_app_name(
+                str(app_dir), "m52_app", str(self.zephyr_base), "cm52"
+            ),
+            "cm52",
+        )
+
+        # Verify shared-app_dir helper resolves as COMPANION (no MAIN BOOTLOADER_MCUBOOT)
+        sb_kconfig_dir = self.zephyr_base / "share" / "sysbuild"
+        sb_kconfig_dir.mkdir(parents=True, exist_ok=True)
+        (sb_kconfig_dir / "Kconfig").write_text(
+            'config BOOTLOADER_MCUBOOT\n\tbool "MCUboot"\n'
+        )
+        sb_kconf = self._make_sb_kconf({"BOOTLOADER_MCUBOOT": "y"})
+        sb_kconf.kconfig_filenames = [str(sb_kconfig_dir / "Kconfig")]
+        self.kconfig_mock.Kconfig.return_value = sb_kconf
+        out_dir = Path(self.test_dir) / "out_companion"
+        out_dir.mkdir()
+        tracker = kconfig_utils.InputRecorder()
+        with patch.dict(os.environ, {"BOARD": "nrf52840dk", "srctree": str(self.zephyr_base)}, clear=False):
+            forced_path = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                parsed,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+        # COMPANION receives no MAIN MCUboot forced configs
+        self.assertIsNone(forced_path)
+
+        # Contrast: without --helper-name, same app_dir resolves as MAIN and emits BOOTLOADER_MCUBOOT
+        parsed_main = MagicMock()
+        parsed_main.app_dir = str(app_dir)
+        parsed_main.app_name = "main"
+        parsed_main.helper_name = ""
+        parsed_main.sysbuild_app_dir = str(app_dir)
+        parsed_main.forced_conf_fragments = []
+        with patch.dict(os.environ, {"BOARD": "nrf52840dk", "srctree": str(self.zephyr_base)}, clear=False):
+            forced_main = kconfig_gen_values.generate_sysbuild_forced_config(
+                str(self.zephyr_base),
+                parsed_main,
+                str(out_dir),
+                str(board_dir),
+                tracker=tracker,
+            )
+        self.assertIsNotNone(forced_main)
+        self.assertIn("CONFIG_BOOTLOADER_MCUBOOT=y", Path(forced_main).read_text())
+
+    def test_sysbuild_application_config_dir_kconfig_and_overlay_precedence(self):
+        board_dir = self.zephyr_base / "boards" / "custom" / "ref_dk"
+        board_dir.mkdir(parents=True, exist_ok=True)
+        (board_dir / "ref_dk.dts").write_text('/dts-v1/;\n/ { base_node {}; };\n')
+        (board_dir / "ref_dk_defconfig").write_text("CONFIG_BOARD_BASE=y\n")
+        (board_dir / "cm52.conf").write_text("CONFIG_BOARD_HELPER=y\n")
+
+        # Shield under OOT boards root
+        oot_root = Path(self.test_dir) / "oot_sb_shield"
+        sh_dir = oot_root / "boards" / "shields" / "my_shield"
+        sh_dir.mkdir(parents=True)
+        (sh_dir / "shield.yml").write_text("shield:\n  name: my_shield\n")
+        sh_conf = sh_dir / "my_shield.conf"
+        sh_conf.write_text("CONFIG_SHIELD_OPT=y\n")
+
+        # Helper app and parent sysbuild app
+        helper_app = Path(self.test_dir) / "apps" / "cm52"
+        helper_app.mkdir(parents=True)
+        (helper_app / "prj.conf").write_text("CONFIG_HELPER_DEFAULT_PRJ=y\n")
+
+        parent_app = Path(self.test_dir) / "apps" / "main"
+        sb_img_dir = parent_app / "sysbuild" / "cm52"
+        sb_img_boards = sb_img_dir / "boards"
+        sb_img_boards.mkdir(parents=True)
+        sb_prj = sb_img_dir / "prj.conf"
+        sb_prj.write_text("CONFIG_SB_IMG_PRJ=y\n")
+        sb_board_conf = sb_img_boards / "ref_dk.conf"
+        sb_board_conf.write_text("CONFIG_SB_IMG_BOARD=y\n")
+        sb_extra_conf = parent_app / "sysbuild" / "cm52.conf"
+        sb_extra_conf.write_text("CONFIG_SB_EXTRA=y\n")
+
+        args = MagicMock()
+        args.board = "ref_dk"
+        args.app_dir = str(helper_app)
+        args.app_name = "cm52"
+        args.helper_name = "cm52"
+        args.sysbuild_app_dir = str(parent_app)
+        args.zephyr_base = str(self.zephyr_base)
+        args.shields = ["my_shield"]
+        args.oot_dts_roots = [str(oot_root)]
+        args.modules = []
+        args.dtc_overlays = []
+
+        tracker = kconfig_utils.InputRecorder()
+        with patch.dict(
+            os.environ,
+            {"BOARD": "ref_dk", "BOARD_QUALIFIERS": "", "BOARD_REVISION": ""},
+            clear=False,
+        ):
+            # 1. Kconfig fragment ordering: sysbuild/<image>/prj.conf replaces
+            # helper_app/prj.conf and precedes board_app, board, shield, and sysbuild/<image>.conf.
+            confs = kconfig_gen_values.get_conf_files(
+                args, str(board_dir), tracker=tracker
+            )
+            self.assertEqual(
+                confs,
+                [
+                    str(board_dir / "ref_dk_defconfig"),
+                    str(sb_prj),
+                    str(board_dir / "cm52.conf"),
+                    str(sb_board_conf),
+                    str(sh_conf.resolve()),
+                    str(sb_extra_conf),
+                ],
+            )
+            self.assertNotIn(str(helper_app / "prj.conf"), confs)
+
+            # 2. DTS overlay precedence with APPLICATION_CONFIG_DIR = sysbuild/cm52:
+            # 2a. Only app.overlay exists -> used as fallback.
+            sb_app_ov = sb_img_dir / "app.overlay"
+            sb_app_ov.write_text('/ { from_app_overlay {}; };\n')
+            ovs_fallback = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_fallback, [str(sb_app_ov)])
+
+            # 2b. Adding sysbuild/cm52/boards/ref_dk.overlay suppresses app.overlay.
+            sb_board_ov = sb_img_boards / "ref_dk.overlay"
+            sb_board_ov.write_text('/ { from_board_overlay {}; };\n')
+            ovs_board = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_board, [str(sb_board_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_board)
+
+            # 2c. Adding sysbuild/cm52.overlay applies after boards/ref_dk.overlay
+            # and still suppresses app.overlay.
+            sb_extra_ov = parent_app / "sysbuild" / "cm52.overlay"
+            sb_extra_ov.write_text('/ { from_sb_extra_overlay {}; };\n')
+            ovs_extra = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_extra, [str(sb_board_ov), str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_extra)
+
+            # 2d. Removing board overlay leaves sysbuild/cm52.overlay suppressing app.overlay.
+            sb_board_ov.unlink()
+            ovs_extra_only = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_extra_only, [str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_extra_only)
+
+            # 2e. Without sysbuild/cm52/prj.conf (config_dir != sb_img_dir),
+            # boards/ref_dk.overlay + sysbuild/cm52.overlay still suppress app.overlay.
+            sb_prj.unlink()
+            sb_board_ov.write_text('/ { from_board_overlay {}; };\n')
+            ovs_no_prj_board = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_no_prj_board, [str(sb_board_ov), str(sb_extra_ov)])
+            self.assertNotIn(str(sb_app_ov), ovs_no_prj_board)
+
+            # 2f. Without sysbuild/cm52/prj.conf and without board/extra overlays,
+            # sysbuild/cm52/app.overlay is used as fallback (and shadows helper app.overlay).
+            sb_board_ov.unlink()
+            sb_extra_ov.unlink()
+            (helper_app / "app.overlay").write_text('/ { from_helper_app {}; };\n')
+            ovs_no_prj_fallback = kconfig_gen_values.discover_overlays(
+                str(helper_app),
+                "ref_dk",
+                "",
+                "",
+                str(board_dir),
+                "cm52",
+                tracker=tracker,
+                sysbuild_app_dir=str(parent_app),
+                zephyr_base=str(self.zephyr_base),
+                helper_name="cm52",
+            )
+            self.assertEqual(ovs_no_prj_fallback, [str(sb_app_ov)])
+
+    def test_compute_mcuboot_footer_sizes_ram_load_and_swap_move(self):
+        nvm_dev = MagicMock()
+        nvm_dev.compats = ["soc-nv-flash"]
+        erase_prop = MagicMock(val=4096)
+        write_prop = MagicMock(val=32)
+        nvm_dev.props = {
+            "erase-block-size": erase_prop,
+            "write-block-size": write_prop,
+        }
+
+        partitions = MagicMock()
+        partitions.compats = ["fixed-partitions"]
+        partitions.parent = nvm_dev
+
+        slot0 = MagicMock()
+        slot0.compats = []
+        slot0.parent = partitions
+        slot0.regs = [MagicMock(size=8 * 1024 * 1024)]
+
+        slot1 = MagicMock()
+        slot1.compats = []
+        slot1.parent = partitions
+        slot1.regs = [MagicMock(size=8 * 1024 * 1024)]
+
+        edt = MagicMock()
+        edt.label2node = {
+            "slot0_partition": slot0,
+            "slot1_partition": slot1,
+        }
+
+        def make_sb_kconf(true_syms):
+            sb = MagicMock()
+            sb.syms = {
+                name: MagicMock(str_value="y") for name in true_syms
+            }
+            return sb
+
+        # RAM_LOAD_WITH_REVERT + RSA-2048 + write_size=32:
+        # magic=32, swap_data=128 -> upgrade=160 (0xa0); + tlv=336 -> 496 (0x1f0)
+        sb_ram = make_sb_kconf([
+            "BOOTLOADER_MCUBOOT",
+            "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
+            "BOOT_SIGNATURE_TYPE_RSA",
+        ])
+        self.assertEqual(
+            kconfig_gen_values.compute_mcuboot_footer_sizes(sb_ram, edt),
+            (0x1F0, 0xA0),
+        )
+        self.assertEqual(
+            kconfig_gen_values._compute_mcuboot_min_sectors(edt),
+            2048,
+        )
+
+        # SWAP_USING_MOVE + ECDSA-P256 + write_size=8, erase_size=4096, 64 KiB slots (16 sectors):
+        # magic=16, swap_data=32, status=16*24=384 -> trailer=432 -> align_up(432, 4096)=4096
+        # required = 4096 + 150 + 4096 = 8342; upgrade = 4096 + 4096 = 8192
+        write_prop.val = 8
+        slot0.regs = [MagicMock(size=64 * 1024)]
+        slot1.regs = [MagicMock(size=64 * 1024)]
+        sb_move = make_sb_kconf([
+            "BOOTLOADER_MCUBOOT",
+            "MCUBOOT_MODE_SWAP_USING_MOVE",
+            "BOOT_SIGNATURE_TYPE_ECDSA_P256",
+        ])
+        self.assertEqual(
+            kconfig_gen_values.compute_mcuboot_footer_sizes(sb_move, edt),
+            (8342, 8192),
+        )
+
+
+class TestMcubootFooterEdgeCases(unittest.TestCase):
+    def _make_sb_kconf(self, enabled_syms):
+        class _FakeSym:
+            def __init__(self, v):
+                self.str_value = v
+
+        class _FakeKconf:
+            def __init__(self, syms):
+                self.syms = {k: _FakeSym("y") for k in syms}
+
+        return _FakeKconf(enabled_syms)
+
+    def _make_edt(self, slot_size=0x100000, erase_size=None, write_size=8):
+        import types
+
+        props = {}
+        if erase_size is not None:
+            props["erase-block-size"] = types.SimpleNamespace(val=erase_size)
+        if write_size is not None:
+            props["write-block-size"] = types.SimpleNamespace(val=write_size)
+        nvm = types.SimpleNamespace(compats=("soc-nv-flash",), props=props, parent=None)
+        parts = types.SimpleNamespace(compats=("fixed-partitions",), props={}, parent=nvm)
+        slot0 = types.SimpleNamespace(
+            regs=(types.SimpleNamespace(size=slot_size),), parent=parts
+        )
+        slot1 = types.SimpleNamespace(
+            regs=(types.SimpleNamespace(size=slot_size),), parent=parts
+        )
+        return types.SimpleNamespace(
+            label2node={"slot0_partition": slot0, "slot1_partition": slot1}
+        )
+
+    def test_rsa_3072_and_auto_fallback_and_inline_comments(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod_bz = Path(tmpdir, "mcuboot_mod", "boot", "zephyr")
+            (mod_bz / "boards").mkdir(parents=True)
+            (mod_bz / "prj.conf").write_text("", encoding="utf-8")
+            (mod_bz / "boards" / "my_board.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n # manual override\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=512 # 2MB / 4KB\n"
+                "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN=3072 # RSA-3072\n",
+                encoding="utf-8",
+            )
+            tracker = kconfig_utils.InputRecorder()
+            auto, sectors, enctlv, rsa_len = kconfig_gen_values._read_mcuboot_conf_overrides(
+                "",
+                "",
+                "my_board",
+                "",
+                "",
+                modules=[str(Path(tmpdir, "mcuboot_mod"))],
+                tracker=tracker,
+            )
+            self.assertFalse(auto)
+            self.assertEqual(sectors, 512)
+            self.assertFalse(enctlv)
+            self.assertEqual(rsa_len, 3072)
+
+            sb = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
+                "BOOT_SIGNATURE_TYPE_RSA",
+            ])
+            edt_no_erase = self._make_edt(erase_size=None, write_size=8)
+            rom_2048, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb, edt_no_erase, rsa_len=2048
+            )
+            rom_3072, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb, edt_no_erase, rsa_len=3072
+            )
+            self.assertEqual(rom_3072 - rom_2048, 128)
+
+            # When max_sectors_auto=True and slot_min_sectors==0, stale max_img_sectors is ignored (uses 128)
+            sb_swap = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SWAP_SCRATCH",
+                "BOOT_SIGNATURE_TYPE_RSA",
+            ])
+            rom_auto, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb_swap, edt_no_erase, max_sectors_auto=True, max_img_sectors=2048
+            )
+            rom_128, _ = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb_swap, edt_no_erase, max_sectors_auto=False, max_img_sectors=128
+            )
+            self.assertEqual(rom_auto, rom_128)
+
+            # swap_save_enctlv ignored on SINGLE_APP
+            sb_single = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SINGLE_APP",
+                "BOOT_SIGNATURE_TYPE_RSA",
+                "BOOT_ENCRYPTION",
+            ])
+            self.assertEqual(
+                kconfig_gen_values.compute_mcuboot_footer_sizes(
+                    sb_single, edt_no_erase, swap_save_enctlv=True
+                ),
+                kconfig_gen_values.compute_mcuboot_footer_sizes(
+                    sb_single, edt_no_erase, swap_save_enctlv=False
+                ),
+            )
+
+    def test_mcuboot_conf_overrides_tracks_negative_modules_and_reads_yml_and_sysbuild_conf(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zephyr_base = tmp / "zephyr"
+            (zephyr_base / "share" / "sysbuild").mkdir(parents=True)
+            (zephyr_base / "share" / "sysbuild" / "Kconfig").write_text(
+                'config BOOTLOADER_MCUBOOT\n\tbool "MCUboot"\n'
+                'config MCUBOOT_MODE_SWAP_SCRATCH\n\tbool "Swap scratch"\n'
+                'config BOOT_SIGNATURE_TYPE_RSA\n\tbool "RSA"\n'
+                'config BOOT_ENCRYPTION\n\tbool "Enc"\n',
+                encoding="utf-8",
+            )
+            mod_other = tmp / "other_mod"
+            mod_other.mkdir()
+            mod_mcuboot = tmp / "mcuboot_mod"
+            (mod_mcuboot / "boot" / "zephyr").mkdir(parents=True)
+            (mod_mcuboot / "boot" / "zephyr" / "prj.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=y\n", encoding="utf-8"
+            )
+
+            app_dir = tmp / "my_app"
+            (app_dir / "boards").mkdir(parents=True)
+            (app_dir / "boot_base.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=256\n",
+                encoding="utf-8",
+            )
+            (app_dir / "boot_board.conf").write_text(
+                "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO=n\n"
+                "CONFIG_BOOT_MAX_IMG_SECTORS=64\n"
+                "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN=3072\n",
+                encoding="utf-8",
+            )
+            (app_dir / "sysbuild.yml").write_text(
+                "helpers:\n"
+                "  mcuboot:\n"
+                '    target: "@mcuboot//boot/zephyr:mcuboot"\n'
+                "    conf_fragments:\n"
+                "      - boot_base.conf\n",
+                encoding="utf-8",
+            )
+            (app_dir / "boards" / "my_board.sysbuild.yml").write_text(
+                "helpers:\n"
+                "  mcuboot:\n"
+                '    target: "@mcuboot//boot/zephyr:mcuboot"\n'
+                "    conf_fragments:\n"
+                "      - boot_board.conf\n",
+                encoding="utf-8",
+            )
+            (app_dir / "sysbuild.conf").write_text(
+                "SB_CONFIG_BOOTLOADER_MCUBOOT=y\n"
+                "SB_CONFIG_MCUBOOT_MODE_SWAP_SCRATCH=y\n"
+                "SB_CONFIG_BOOT_SIGNATURE_TYPE_RSA=y\n"
+                "SB_CONFIG_BOOT_ENCRYPTION=y\n"
+                "mcuboot_CONFIG_BOOT_SWAP_SAVE_ENCTLV=y\n",
+                encoding="utf-8",
+            )
+
+            board_dir = tmp / "board"
+            board_dir.mkdir()
+            out_dir = tmp / "out"
+            out_dir.mkdir()
+            args = MagicMock()
+            args.app_dir = str(app_dir)
+            args.app_name = "my_app"
+            args.helper_name = ""
+            args.sysbuild_app_dir = None
+            args.modules = [str(mod_other), str(mod_mcuboot)]
+            args.forced_conf_fragments = []
+
+            edt = self._make_edt(slot_size=0x100000, erase_size=4096, write_size=8)
+            tracker = kconfig_utils.InputRecorder()
+            footer_out = {}
+            sb = self._make_sb_kconf([
+                "BOOTLOADER_MCUBOOT",
+                "MCUBOOT_MODE_SWAP_SCRATCH",
+                "BOOT_SIGNATURE_TYPE_RSA",
+                "BOOT_ENCRYPTION",
+            ])
+            sb.kconfig_filenames = []
+            sb.load_config = MagicMock()
+            sb.syms["BOOTLOADER_MCUBOOT"].set_value = MagicMock()
+            fake_kconfiglib = MagicMock()
+            fake_kconfiglib.Kconfig.return_value = sb
+            with patch.dict(sys.modules, {"kconfiglib": fake_kconfiglib}), patch.dict(
+                os.environ,
+                {
+                    "BOARD": "my_board",
+                    "BOARD_QUALIFIERS": "",
+                    "BOARD_REVISION": "",
+                    "srctree": str(zephyr_base),
+                },
+                clear=False,
+            ):
+                kconfig_gen_values.generate_sysbuild_forced_config(
+                    str(zephyr_base),
+                    args,
+                    str(out_dir),
+                    str(board_dir),
+                    tracker=tracker,
+                    edt=edt,
+                    mcuboot_footer_out=footer_out,
+                )
+
+            # Negative lookup on earlier module's boot/zephyr/prj.conf is tracked
+            self.assertIn(
+                os.path.realpath(str(mod_other / "boot" / "zephyr" / "prj.conf")),
+                tracker.files,
+            )
+            # Board-specific sysbuild.yml conf_fragments (64 sectors, RSA-3072)
+            # + sysbuild.conf mcuboot_CONFIG_BOOT_SWAP_SAVE_ENCTLV=y were applied
+            expected = kconfig_gen_values.compute_mcuboot_footer_sizes(
+                sb,
+                edt,
+                max_sectors_auto=False,
+                max_img_sectors=64,
+                swap_save_enctlv=True,
+                rsa_len=3072,
+            )
+            self.assertEqual(
+                (footer_out["rom_end_offset"], footer_out["update_footer_size"]),
+                expected,
+            )
+
+    def test_filter_visible_hex_overrides_respects_symbol_visibility(self):
+        import types
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zephyr_base = tmp / "zephyr"
+            (zephyr_base / "scripts" / "kconfig").mkdir(parents=True)
+            kconfig_file = tmp / "Kconfig"
+            kconfig_file.write_text("# dummy\n", encoding="utf-8")
+            conf_no_img = tmp / "no_img.conf"
+            conf_no_img.write_text("# CONFIG_IMG_MANAGER is not set\n", encoding="utf-8")
+            conf_with_img = tmp / "with_img.conf"
+            conf_with_img.write_text("CONFIG_IMG_MANAGER=y\n", encoding="utf-8")
+
+            class _FakeProbeKconf:
+                def __init__(self, *_args, **_kwargs):
+                    self.syms = {
+                        "ROM_END_OFFSET": types.SimpleNamespace(visibility=2),
+                        "MCUBOOT_UPDATE_FOOTER_SIZE": types.SimpleNamespace(visibility=0),
+                    }
+
+                def load_config(self, cfg_path, replace=True):
+                    if "CONFIG_IMG_MANAGER=y" in Path(cfg_path).read_text(encoding="utf-8"):
+                        self.syms["MCUBOOT_UPDATE_FOOTER_SIZE"].visibility = 2
+
+            fake_kconfiglib = types.SimpleNamespace(Kconfig=_FakeProbeKconf)
+            fake_kconfigfunctions = types.SimpleNamespace(edt=None, edtlib=None)
+            overrides = {"ROM_END_OFFSET": 0x1F0, "MCUBOOT_UPDATE_FOOTER_SIZE": 0xA0}
+            with patch.dict(
+                sys.modules,
+                {
+                    "kconfiglib": fake_kconfiglib,
+                    "kconfigfunctions": fake_kconfigfunctions,
+                },
+            ):
+                vis_no_img = kconfig_gen_values._filter_visible_hex_overrides(
+                    str(zephyr_base), str(kconfig_file), [str(conf_no_img)], overrides
+                )
+                vis_with_img = kconfig_gen_values._filter_visible_hex_overrides(
+                    str(zephyr_base), str(kconfig_file), [str(conf_with_img)], overrides
+                )
+            self.assertEqual(vis_no_img, {"ROM_END_OFFSET": 0x1F0})
+            self.assertEqual(vis_with_img, overrides)
+
+            # Root-package //:file labels resolve under the workspace root without a leading slash.
+            (tmp / "MODULE.bazel").write_text("", encoding="utf-8")
+            sub_app = tmp / "apps" / "main"
+            sub_app.mkdir(parents=True)
+            self.assertEqual(
+                kconfig_gen_values._resolve_sysbuild_yml_path(
+                    str(sub_app), "//:root_boot.conf"
+                ),
+                str(tmp / "root_boot.conf"),
+            )
 
 
 if __name__ == '__main__':

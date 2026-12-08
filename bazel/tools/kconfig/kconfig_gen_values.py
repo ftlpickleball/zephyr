@@ -35,19 +35,269 @@ def parse_args():
     parser.add_argument("--kconfig-symbols-file", default=None)
     parser.add_argument("--kconfig-dts-file", default=None)
     parser.add_argument("--app-name", default="zephyr_app")
+    parser.add_argument("--helper-name", default="")
     parser.add_argument("--toolchain-variant", default=None)
     parser.add_argument("--conf-fragments", nargs="+", default=[])
     parser.add_argument("--forced-conf-fragments", nargs="+", default=[])
     parser.add_argument("--dtc-overlays", nargs="+", default=[])
+    parser.add_argument("--shields", nargs="+", default=[])
     return parser.parse_args()
+
+
+def _list_attr(args, name):
+    raw = getattr(args, name, None)
+    return list(raw) if isinstance(raw, (list, tuple)) else []
+
+
+def _extract_shields(args):
+    raw = getattr(args, "shields", None)
+    if isinstance(raw, str):
+        tokens = re.split(r"[;,\s]+", raw.strip())
+    elif isinstance(raw, (list, tuple)):
+        tokens = []
+        for item in raw:
+            if isinstance(item, str):
+                tokens.extend(re.split(r"[;,\s]+", item.strip()))
+    else:
+        return []
+    result = []
+    for tok in tokens:
+        if tok and tok not in result:
+            result.append(tok)
+    return result
+
+def _detect_pre_dt_board_compiler(board_dir, board_qualifiers, tracker=None):
+    """Inspects <board_dir>/pre_dt_board.cmake for TOOLCHAIN_VARIANT_COMPILER."""
+    if not board_dir:
+        return None
+    pre_dt_path = os.path.join(board_dir, "pre_dt_board.cmake")
+    if tracker is not None:
+        tracker.add(pre_dt_path)
+    if not os.path.isfile(pre_dt_path):
+        return None
+    try:
+        content = Path(pre_dt_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+    cmake_quals = "/" + board_qualifiers.lstrip("/") if board_qualifiers else ""
+
+    def _eval_qual_cond(cond_str):
+        m_qual = re.search(
+            r'(\bNOT\s+)?BOARD_QUALIFIERS\s+MATCHES\s+"([^"]+)"',
+            cond_str,
+            re.IGNORECASE,
+        )
+        if not m_qual:
+            return True
+        matched = bool(re.search(m_qual.group(2), cmake_quals))
+        return (not matched) if m_qual.group(1) else matched
+
+    # Each frame is [branch_taken, currently_active]
+    qual_stack = []
+    detected = None
+    for raw_line in content.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m_if = re.match(r"^if\s*\((.*)\)\s*$", line, re.IGNORECASE)
+        if m_if:
+            parent_active = all(frame[1] for frame in qual_stack)
+            cond_val = parent_active and _eval_qual_cond(m_if.group(1))
+            qual_stack.append([cond_val, cond_val])
+            continue
+        m_elif = re.match(r"^elseif\s*\((.*)\)\s*$", line, re.IGNORECASE)
+        if m_elif:
+            if qual_stack:
+                parent_active = all(frame[1] for frame in qual_stack[:-1])
+                taken = qual_stack[-1][0]
+                active = parent_active and (not taken) and _eval_qual_cond(m_elif.group(1))
+                qual_stack[-1] = [taken or active, active]
+            continue
+        if re.match(r"^else\s*\(.*\)\s*$", line, re.IGNORECASE):
+            if qual_stack:
+                parent_active = all(frame[1] for frame in qual_stack[:-1])
+                taken = qual_stack[-1][0]
+                active = parent_active and (not taken)
+                qual_stack[-1] = [True, active]
+            continue
+        if re.match(r"^endif\s*\(.*\)\s*$", line, re.IGNORECASE):
+            if qual_stack:
+                qual_stack.pop()
+            continue
+        if all(frame[1] for frame in qual_stack):
+            m_set = re.search(
+                r'set\s*\(\s*TOOLCHAIN_VARIANT_COMPILER\s+"?([a-zA-Z0-9_-]+)"?',
+                line,
+            )
+            if m_set:
+                detected = m_set.group(1)
+    return detected
+
+
+def _parse_zephyr_version_file(version_path):
+    """Parses a Zephyr/MCUboot VERSION file matching cmake/modules/version.cmake."""
+    try:
+        ver = Path(version_path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m_major = re.search(r"(?m)^[ \t]*VERSION_MAJOR[ \t]*=[ \t]*([0-9]+)", ver)
+    m_minor = re.search(r"(?m)^[ \t]*VERSION_MINOR[ \t]*=[ \t]*([0-9]+)", ver)
+    m_patch = re.search(r"(?m)^[ \t]*PATCHLEVEL[ \t]*=[ \t]*([0-9]+)", ver)
+    m_tweak = re.search(r"(?m)^[ \t]*VERSION_TWEAK[ \t]*=[ \t]*([0-9]+)", ver)
+    if not (m_major and m_minor and m_patch):
+        return None
+    major = int(m_major.group(1))
+    minor = int(m_minor.group(1))
+    patch = int(m_patch.group(1))
+    tweak = int(m_tweak.group(1)) if m_tweak else 0
+    m_extra = re.search(r"(?m)^[ \t]*EXTRAVERSION[ \t]*=[ \t]*([a-zA-Z0-9.\-]*)", ver)
+    extra = m_extra.group(1) if m_extra else ""
+    without_tweak = f"{major}.{minor}.{patch}"
+    with_tweak = f"{without_tweak}+{tweak}"
+    version_string = f"{without_tweak}-{extra}" if extra else without_tweak
+    version_tweak_string = with_tweak
+    version_extended_string = f"{version_string}+{tweak}"
+    version_number_int = (major << 16) | (minor << 8) | patch
+    version_int = (version_number_int << 8) | tweak
+    return {
+        "major": major,
+        "minor": minor,
+        "patch": patch,
+        "tweak": tweak,
+        "extra": extra,
+        "version_string": version_string,
+        "version_tweak_string": version_tweak_string,
+        "version_extended_string": version_extended_string,
+        "version_number_int": version_number_int,
+        "version_number_hex": f"0x{version_number_int:x}",
+        "version_hex": f"0x{version_int:x}",
+    }
+
+
+def _find_app_version_file(app_dir, *, tracker=None):
+    """Finds VERSION in app_dir (or module root ../../VERSION for boot/zephyr)."""
+    if not isinstance(app_dir, (str, os.PathLike)) or not app_dir:
+        return None
+    abs_app = os.path.abspath(str(app_dir))
+    cand_paths = [os.path.join(abs_app, "VERSION")]
+    if abs_app.replace("\\", "/").rstrip("/").endswith("/boot/zephyr"):
+        cand_paths.append(
+            os.path.normpath(os.path.join(abs_app, "..", "..", "VERSION"))
+        )
+    for p in cand_paths:
+        if tracker is not None:
+            tracker.add(p)
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _render_version_header(template_content, parsed, version_type="APP"):
+    """Renders version.h.in for KERNEL or APP matching cmake/gen_version_h.cmake."""
+    build_version_name = (
+        "BUILD_VERSION"
+        if version_type == "KERNEL"
+        else f"{version_type}_BUILD_VERSION"
+    )
+    template_dict = {
+        "VERSION_TYPE": version_type,
+        "ZEPHYR_VERSION_CODE": str(parsed["version_number_int"]),
+        f"{version_type}VERSION": parsed["version_hex"],
+        f"{version_type}_VERSION_NUMBER": parsed["version_number_hex"],
+        f"{version_type}_VERSION_MAJOR": str(parsed["major"]),
+        f"{version_type}_VERSION_MINOR": str(parsed["minor"]),
+        f"{version_type}_PATCHLEVEL": str(parsed["patch"]),
+        f"{version_type}_VERSION_TWEAK": str(parsed["tweak"]),
+        f"{version_type}_VERSION_EXTRA": parsed["extra"],
+        f"{version_type}_VERSION_STRING": parsed["version_string"],
+        f"{version_type}_VERSION_EXTENDED_STRING": parsed[
+            "version_extended_string"
+        ],
+        f"{version_type}_VERSION_TWEAK_STRING": parsed["version_tweak_string"],
+        f"{version_type}_VERSION_CUSTOMIZATION": "",
+        "BUILD_VERSION_NAME": build_version_name,
+        build_version_name: "v" + parsed["version_string"],
+    }
+    if version_type == "KERNEL":
+        rendered = template_content.replace("#cmakedefine", "#define")
+    else:
+        lines = []
+        for line in template_content.splitlines():
+            if line.startswith("#cmakedefine "):
+                macro_tok = (
+                    line[len("#cmakedefine ") :]
+                    .split(" ", 1)[0]
+                    .split("(", 1)[0]
+                )
+                lines.append(f"/* #undef {macro_tok} */")
+            else:
+                lines.append(line)
+        rendered = "\n".join(lines) + "\n"
+    for variable, value in template_dict.items():
+        rendered = rendered.replace("@" + variable + "@", value)
+    return rendered
+
+
+def generate_app_version_header(zephyr_base, app_dir, output_dir, *, tracker=None):
+    """Generates <output_dir>/zephyr/app_version.h when an app VERSION file exists."""
+    ver_file = _find_app_version_file(app_dir, tracker=tracker)
+    if not ver_file:
+        return None
+    parsed = _parse_zephyr_version_file(ver_file)
+    if not parsed:
+        return None
+    template_path = os.path.join(zephyr_base, "version.h.in")
+    if tracker is not None:
+        tracker.add(template_path)
+    if not os.path.isfile(template_path):
+        return None
+    template_content = Path(template_path).read_text(encoding="utf-8")
+    out_path = os.path.join(output_dir, "zephyr", "app_version.h")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    Path(out_path).write_text(
+        _render_version_header(template_content, parsed, "APP"),
+        encoding="utf-8",
+    )
+    return out_path
+
 
 def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None):
     kconfig_utils.sanitize_host_env()
     os.environ["srctree"] = zephyr_base
     os.environ["ZEPHYR_BASE"] = zephyr_base
     os.environ["KCONFIG_BINARY_DIR"] = output_dir
-    if getattr(args, "app_dir", None):
-        os.environ["APPLICATION_SOURCE_DIR"] = os.path.abspath(str(args.app_dir))
+    app_dir_val = getattr(args, "app_dir", None)
+    if isinstance(app_dir_val, (str, os.PathLike)) and app_dir_val:
+        os.environ["APPLICATION_SOURCE_DIR"] = os.path.abspath(str(app_dir_val))
+
+    kernel_ver_file = os.path.join(zephyr_base, "VERSION")
+    if tracker is not None:
+        tracker.add(kernel_ver_file)
+    if os.path.isfile(kernel_ver_file):
+        kver = _parse_zephyr_version_file(kernel_ver_file)
+        if kver:
+            os.environ["KERNELVERSION"] = kver["version_hex"]
+
+    app_ver_file = _find_app_version_file(app_dir_val, tracker=tracker)
+    if app_ver_file:
+        aver = _parse_zephyr_version_file(app_ver_file)
+        if aver:
+            os.environ["VERSION_MAJOR"] = str(aver["major"])
+            os.environ["APP_VERSION_MAJOR"] = str(aver["major"])
+            os.environ["APP_VERSION_MINOR"] = str(aver["minor"])
+            os.environ["APP_PATCHLEVEL"] = str(aver["patch"])
+            os.environ["APP_TWEAK"] = str(aver["tweak"])
+            os.environ["APP_VERSION_TWEAK"] = str(aver["tweak"])
+            os.environ["APP_VERSION_EXTRA"] = aver["extra"]
+            os.environ["APP_VERSION_STRING"] = aver["version_string"]
+            os.environ["APP_VERSION_EXTENDED_STRING"] = aver[
+                "version_extended_string"
+            ]
+            os.environ["APP_VERSION_TWEAK_STRING"] = aver[
+                "version_tweak_string"
+            ]
+            os.environ["APPVERSION"] = aver["version_string"]
 
     # Replicate Zephyr SDK compiler capabilities for Kconfig
     os.environ["TOOLCHAIN_HAS_PICOLIBC"] = "y"
@@ -61,17 +311,37 @@ def setup_environment(args, zephyr_base, output_dir, board_dir, *, tracker=None)
     os.environ["BOARD"] = board_name
     os.environ["BOARD_QUALIFIERS"] = board_qualifiers
     os.environ["BOARD_REVISION"] = board_revision
+    shields = _extract_shields(args)
+    if shields:
+        os.environ["SHIELD_AS_LIST"] = ";".join(shields)
     os.environ["ARCH"] = "*"
     os.environ["HWM_SCHEME"] = "v2"
     os.environ["KCONFIG_FUNCTIONS"] = "kconfigfunctions"
-    # Determine toolchain variant similar to Zephyr's FindHostTools.cmake
-    toolchain_variant = args.toolchain_variant
-    if toolchain_variant in (None, "", "gcc", "llvm"):
+
+    # Determine toolchain variant and compiler family matching Zephyr CMake
+    # (FindHostTools.cmake + cmake/toolchain/zephyr/generic.cmake).
+    raw_variant = getattr(args, "toolchain_variant", None)
+    if not raw_variant:
+        raw_variant = _detect_pre_dt_board_compiler(
+            board_dir, board_qualifiers, tracker=tracker
+        )
+
+    toolchain_variant = raw_variant
+    if toolchain_variant in (None, "", "gcc", "gnu", "llvm", "clang"):
         board_dir_lower = board_dir.lower()
         if "native" in args.board or "boards/native" in board_dir_lower or "posix" in board_dir_lower:
             toolchain_variant = "host"
         else:
             toolchain_variant = "zephyr"
+
+    if raw_variant in ("llvm", "clang"):
+        os.environ["TOOLCHAIN_VARIANT_COMPILER"] = "llvm"
+        os.environ["TOOLCHAIN_HAS_LIBCXX"] = "y"
+    elif raw_variant == "xt-clang":
+        os.environ["TOOLCHAIN_HAS_LIBCXX"] = "y"
+    elif toolchain_variant in ("zephyr", "host"):
+        os.environ["TOOLCHAIN_VARIANT_COMPILER"] = "gnu"
+        os.environ["TOOLCHAIN_HAS_GLIBCXX"] = "y"
 
     os.environ["ZEPHYR_TOOLCHAIN_VARIANT"] = toolchain_variant
     os.environ["TOOLCHAIN_KCONFIG_DIR"] = os.path.join(zephyr_base, "cmake", "toolchain", toolchain_variant)
@@ -119,10 +389,29 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "soc", "Kconfig.soc"), soc_dirs, "SoC Kconfigs", tracker=tracker)
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "soc", "Kconfig.sysbuild"), soc_dirs, "SoC sysbuild Kconfigs", tracker=tracker)
 
+    oot_kconfig_shields, oot_kconfig_defconfigs = (
+        discovery_utils.discover_oot_shield_kconfigs(
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
+    )
+    shield_kconfig = os.path.join(output_dir, "Kconfig.shield")
     shield_defconfig = os.path.join(output_dir, "Kconfig.shield.defconfig")
     os.makedirs(os.path.dirname(shield_defconfig), exist_ok=True)
-    with open(shield_defconfig, "w") as f:
-        f.write("# Empty shield defconfig\n")
+    with open(shield_kconfig, "w", encoding="utf-8") as f:
+        if oot_kconfig_shields:
+            for ks in oot_kconfig_shields:
+                f.write(f'osource "{ks}"\n')
+        else:
+            f.write("# Empty shield Kconfig\n")
+    with open(shield_defconfig, "w", encoding="utf-8") as f:
+        if oot_kconfig_defconfigs:
+            for kd in oot_kconfig_defconfigs:
+                f.write(f'osource "{kd}"\n')
+        else:
+            f.write("# Empty shield defconfig\n")
 
     arch_dirs = []
     arch_root = os.path.join(zephyr_base, "arch")
@@ -134,7 +423,15 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
 
     board_dirs = [board_dir]
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig.defconfig"), board_dirs, "Board defconfigs", tracker=tracker)
-    kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig"), board_dirs, "Board Kconfigs", tracker=tracker)
+    boards_kconfig_path = os.path.join(output_dir, "boards", "Kconfig")
+    kconfig_utils.generate_aggregation_file(boards_kconfig_path, board_dirs, "Board Kconfigs", tracker=tracker)
+    board_revision = os.environ.get("BOARD_REVISION", "")
+    if board_revision:
+        rev_var = re.sub(
+            r"[^a-zA-Z0-9_]", "_", f"BOARD_REVISION_{board_revision}"
+        ).upper()
+        with open(boards_kconfig_path, "a", encoding="utf-8") as f:
+            f.write(f"\nconfig {rev_var}\n\tdef_bool y\n")
     kconfig_utils.generate_aggregation_file(os.path.join(output_dir, "boards", "Kconfig.sysbuild"), board_dirs, "Board sysbuild Kconfigs", tracker=tracker)
 
     board_name = os.environ["BOARD"]
@@ -146,8 +443,75 @@ def generate_kconfig_aggregations(zephyr_base, args, output_dir, board_dir, *, t
     kconfig_sysbuild_modules = os.path.join(output_dir, "Kconfig.sysbuild.modules")
     kconfig_utils.generate_kconfig_sysbuild_modules(zephyr_base, args.modules, kconfig_sysbuild_modules, tracker=tracker)
 
-def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", board_dir="", app_name="", *, tracker):
+
+def _is_mcuboot_app_dir(abs_app_dir):
+    norm = abs_app_dir.replace("\\", "/").rstrip("/")
+    if os.path.basename(norm) == "mcuboot":
+        return True
+    if norm.endswith("/boot/zephyr"):
+        repo_dir = os.path.basename(
+            os.path.dirname(os.path.dirname(norm))
+        ).lower()
+        if "mcuboot" in repo_dir:
+            return True
+    return False
+
+
+def _resolve_effective_app_name(app_dir, app_name="", zephyr_base="", helper_name=""):
+    clean_name = app_name if isinstance(app_name, str) else ""
+    clean_helper = helper_name if isinstance(helper_name, str) else ""
+    if not isinstance(app_dir, (str, os.PathLike)) or not app_dir:
+        return clean_helper or clean_name
+    abs_app_dir = os.path.abspath(str(app_dir)).replace("\\", "/")
+    is_in_tree_test_or_sample = False
+    if isinstance(zephyr_base, (str, os.PathLike)) and zephyr_base:
+        abs_zb = os.path.abspath(str(zephyr_base)).replace("\\", "/").rstrip("/")
+        is_in_tree_test_or_sample = abs_app_dir.startswith(
+            (abs_zb + "/tests/", abs_zb + "/samples/")
+        )
+    if not is_in_tree_test_or_sample and (
+        clean_name == "mcuboot"
+        or clean_helper == "mcuboot"
+        or _is_mcuboot_app_dir(abs_app_dir)
+    ):
+        return "mcuboot"
+    return clean_helper or clean_name
+
+
+def _is_sysbuild_child_domain(app_dir, sysbuild_app_dir, helper_name=""):
+    if not isinstance(sysbuild_app_dir, (str, os.PathLike)) or not sysbuild_app_dir:
+        return False
+    if isinstance(helper_name, str) and bool(helper_name):
+        return True
+    return os.path.abspath(str(sysbuild_app_dir)) != os.path.abspath(str(app_dir))
+
+
+def discover_overlays(
+    app_dir,
+    board_name,
+    board_qualifiers,
+    board_revision="",
+    board_dir="",
+    app_name="",
+    *,
+    tracker,
+    sysbuild_app_dir=None,
+    zephyr_base="",
+    resolved_shields=None,
+    helper_name="",
+):
     overlays = []
+    eff_app_name = _resolve_effective_app_name(
+        app_dir, app_name, zephyr_base, helper_name
+    )
+    is_sb_child = _is_sysbuild_child_domain(app_dir, sysbuild_app_dir, helper_name)
+    config_dir = str(app_dir)
+    if is_sb_child and eff_app_name:
+        sb_img_dir_probe = os.path.join(str(sysbuild_app_dir), "sysbuild", eff_app_name)
+        sb_img_prj_probe = os.path.join(sb_img_dir_probe, "prj.conf")
+        tracker.add(sb_img_prj_probe)
+        if os.path.isfile(sb_img_prj_probe):
+            config_dir = sb_img_dir_probe
 
     # 1. Board-level revision overlays in board_dir
     board_rev_overlays = discovery_utils.get_board_revision_overlays(
@@ -160,18 +524,30 @@ def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", 
         if cand not in overlays:
             overlays.append(cand)
 
+    # 1b. Shield overlays (applied after board/revision DTS, before app overlays)
+    if resolved_shields:
+        for cand in discovery_utils.get_shield_overlays(
+            resolved_shields,
+            board_name,
+            board_qualifiers,
+            board_revision,
+            tracker=tracker,
+        ):
+            if cand not in overlays:
+                overlays.append(cand)
+
     # 2. Board-level app-named overlay in board_dir (e.g., <board_dir>/mcuboot.overlay)
     board_app_overlay_found = False
-    if board_dir and app_name:
-        board_app_overlay = os.path.join(board_dir, f"{app_name}.overlay")
+    if board_dir and eff_app_name:
+        board_app_overlay = os.path.join(board_dir, f"{eff_app_name}.overlay")
         tracker.add(board_app_overlay)
         if os.path.exists(board_app_overlay):
             board_app_overlay_found = True
             if board_app_overlay not in overlays:
                 overlays.append(board_app_overlay)
 
-    # 3. App-level board overlays in app_dir/boards/ (precedence: base -> qualified -> revision -> qualified revision)
-    app_boards_dir = os.path.join(app_dir, "boards")
+    # 3. App-level board overlays in config_dir/boards/ (precedence: base -> qualified -> revision -> qualified revision)
+    app_boards_dir = os.path.join(config_dir, "boards")
     app_board_overlays_found = False
     for cand_file in discovery_utils.get_app_board_override_candidates(
         board_name, board_qualifiers, board_revision, "overlay"
@@ -183,9 +559,46 @@ def discover_overlays(app_dir, board_name, board_qualifiers, board_revision="", 
             if cand_path not in overlays:
                 overlays.append(cand_path)
 
-    # 4. Default app overlay (fallback only when no board-specific overlay exists)
-    if not board_app_overlay_found and not app_board_overlays_found:
-        app_overlay = os.path.join(app_dir, "app.overlay")
+    # 4. Companion / bootloader overlays in parent <sysbuild_app_dir>/sysbuild/
+    sysbuild_overlays_found = False
+    if is_sb_child and eff_app_name:
+        sb_dir = os.path.join(str(sysbuild_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, eff_app_name)
+        sb_overlay_cands = []
+        if os.path.abspath(config_dir) != os.path.abspath(sb_img_dir):
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "overlay"
+            ):
+                sb_overlay_cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        sb_overlay_cands.append(os.path.join(sb_dir, f"{eff_app_name}.overlay"))
+        if board_revision:
+            sb_overlay_cands.append(
+                os.path.join(sb_dir, f"{eff_app_name}_{board_revision}.overlay")
+            )
+        for cand_path in sb_overlay_cands:
+            tracker.add(cand_path)
+            if os.path.exists(cand_path):
+                sysbuild_overlays_found = True
+                if cand_path not in overlays:
+                    overlays.append(cand_path)
+        if (
+            not sysbuild_overlays_found
+            and os.path.abspath(config_dir) != os.path.abspath(sb_img_dir)
+        ):
+            sb_app_overlay = os.path.join(sb_img_dir, "app.overlay")
+            tracker.add(sb_app_overlay)
+            if os.path.exists(sb_app_overlay):
+                sysbuild_overlays_found = True
+                if sb_app_overlay not in overlays:
+                    overlays.append(sb_app_overlay)
+
+    # 5. Default app overlay (fallback only when no board-specific or sysbuild overlay exists)
+    if (
+        not board_app_overlay_found
+        and not app_board_overlays_found
+        and not sysbuild_overlays_found
+    ):
+        app_overlay = os.path.join(config_dir, "app.overlay")
         tracker.add(app_overlay)
         if os.path.exists(app_overlay) and app_overlay not in overlays:
             overlays.append(app_overlay)
@@ -209,7 +622,17 @@ def _make_include_recorder(cmd_preprocessor):
 
     return IncludeRecorder
 
-def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_base_dir=None):
+def preprocess_dts(
+    args,
+    zephyr_base,
+    output_dir,
+    board_dir,
+    *,
+    tracker,
+    rel_base_dir=None,
+    resolved_shields=None,
+    shield_dirs=None,
+):
     # Determine input DTS file
     board_name = os.environ["BOARD"]
     board_qualifiers = os.environ.get("BOARD_QUALIFIERS", "")
@@ -244,11 +667,34 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
     if not dts_file:
         raise RuntimeError(f"Could not find DTS file for board {args.board} in {board_dir}. Tried: {candidates}")
 
-    overlays = discover_overlays(args.app_dir, board_name, board_qualifiers, board_revision, board_dir, getattr(args, "app_name", ""), tracker=tracker)
-    for extra_overlay in getattr(args, "dtc_overlays", []):
+    if resolved_shields is None or shield_dirs is None:
+        resolved_shields, shield_dirs = discovery_utils.resolve_shields(
+            _extract_shields(args),
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
+    overlays = discover_overlays(
+        args.app_dir,
+        board_name,
+        board_qualifiers,
+        board_revision,
+        board_dir,
+        getattr(args, "app_name", ""),
+        tracker=tracker,
+        sysbuild_app_dir=getattr(args, "sysbuild_app_dir", None),
+        zephyr_base=zephyr_base,
+        resolved_shields=resolved_shields,
+        helper_name=getattr(args, "helper_name", ""),
+    )
+    seen_real_overlays = {os.path.realpath(ov) for ov in overlays}
+    for extra_overlay in _list_attr(args, "dtc_overlays"):
         tracker.add(extra_overlay)
-        if os.path.exists(extra_overlay) and extra_overlay not in overlays:
+        real_ov = os.path.realpath(extra_overlay)
+        if os.path.exists(extra_overlay) and real_ov not in seen_real_overlays:
             overlays.append(extra_overlay)
+            seen_real_overlays.add(real_ov)
 
     dts_input_path = os.path.join(output_dir, "dts_input.c")
     os.makedirs(output_dir, exist_ok=True)
@@ -265,8 +711,9 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
 
     raw_roots = (
         [Path(args.app_dir), Path(board_dir)]
-        + [Path(r) for r in args.oot_dts_roots]
-        + [Path(m) for m in args.modules]
+        + [Path(sd) for sd in shield_dirs]
+        + [Path(r) for r in _list_attr(args, "oot_dts_roots")]
+        + [Path(m) for m in _list_attr(args, "modules")]
         + [Path(zephyr_base)]
     )
     dts_roots = []
@@ -277,10 +724,15 @@ def preprocess_dts(args, zephyr_base, output_dir, board_dir, *, tracker, rel_bas
     pcpp_cmd_args = [
         "pcpp",
         "-D__DTS__=1",
+    ]
+    if board_revision:
+        rev_macro = re.sub(r"[^a-zA-Z0-9_]", "_", board_revision).upper()
+        pcpp_cmd_args.append(f"-DBOARD_REVISION_{rev_macro}=1")
+    pcpp_cmd_args.extend([
         os.path.abspath(dts_input_path),
         "-o",
         merged_dts_path,
-    ]
+    ])
     for dts_root in dts_roots:
         directories = [
             "include",
@@ -591,7 +1043,7 @@ def generate_edt_pickle(zephyr_base, output_dir, dts_roots, merged_dts_path, *, 
             "--dts-out",
             rel_dts_debug,
             "--dtc-flags",
-            "Wno-simple_bus_reg",
+            "-Wno-simple_bus_reg",
         ])
         subprocess.run(
             gen_edt_args,
@@ -619,7 +1071,7 @@ def generate_edt_pickle(zephyr_base, output_dir, dts_roots, merged_dts_path, *, 
             "--edt-pickle-out",
             rel_edt_pickle,
             "--dtc-flags",
-            "Wno-simple_bus_reg",
+            "-Wno-simple_bus_reg",
         ])
         subprocess.run(
             cmd,
@@ -695,7 +1147,7 @@ def generate_dts_headers(
         cmd, env=_dts_subprocess_env(zephyr_base), cwd=output_dir, check=True
     )
 
-def get_conf_files(args, board_dir, *, tracker):
+def get_conf_files(args, board_dir, *, tracker, resolved_shields=None):
     board_name = os.environ["BOARD"]
     board_qualifiers = os.environ.get("BOARD_QUALIFIERS", "").lstrip("/")
     board_revision = os.environ.get("BOARD_REVISION", "")
@@ -720,21 +1172,40 @@ def get_conf_files(args, board_dir, *, tracker):
         if rev_defconfig not in conf_files:
             conf_files.append(rev_defconfig)
 
-    # 4. Base application prj.conf and Kconfig
-    prj_conf = os.path.join(args.app_dir, "prj.conf")
+    eff_app_name = _resolve_effective_app_name(
+        args.app_dir,
+        getattr(args, "app_name", ""),
+        getattr(args, "zephyr_base", ""),
+        getattr(args, "helper_name", ""),
+    )
+    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
+    is_sb_child = _is_sysbuild_child_domain(
+        args.app_dir, raw_sb_app_dir, getattr(args, "helper_name", "")
+    )
+    config_dir = str(args.app_dir)
+    if is_sb_child and eff_app_name:
+        sb_img_dir_probe = os.path.join(str(raw_sb_app_dir), "sysbuild", eff_app_name)
+        sb_img_prj_probe = os.path.join(sb_img_dir_probe, "prj.conf")
+        tracker.add(sb_img_prj_probe)
+        if os.path.isfile(sb_img_prj_probe):
+            config_dir = sb_img_dir_probe
+
+    # 4. Base application (or sysbuild/<image>) prj.conf and Kconfig
+    prj_conf = os.path.join(config_dir, "prj.conf")
     tracker.add(prj_conf, os.path.join(args.app_dir, "Kconfig"))
     if os.path.exists(prj_conf):
         conf_files.append(prj_conf)
 
-    # 4b. Board-level app-named conf in board_dir (e.g., <board_dir>/mcuboot.conf)
-    if board_dir and getattr(args, "app_name", ""):
-        board_app_conf = os.path.join(board_dir, f"{args.app_name}.conf")
+    # 4b. Board-level app-named conf in board_dir (e.g., <board_dir>/mcuboot.conf),
+    # merged after prj.conf so board defaults override upstream prj.conf.
+    if board_dir and eff_app_name:
+        board_app_conf = os.path.join(board_dir, f"{eff_app_name}.conf")
         tracker.add(board_app_conf)
         if os.path.exists(board_app_conf) and board_app_conf not in conf_files:
             conf_files.append(board_app_conf)
 
-    # 5. Application board conf candidates (precedence: base -> qualified -> revision -> qualified revision)
-    app_boards_dir = os.path.join(args.app_dir, "boards")
+    # 5. Application (or sysbuild/<image>) board conf candidates
+    app_boards_dir = os.path.join(config_dir, "boards")
     for conf_file in discovery_utils.get_app_board_override_candidates(
         board_name, board_qualifiers, board_revision, "conf"
     ):
@@ -742,8 +1213,416 @@ def get_conf_files(args, board_dir, *, tracker):
         tracker.add(conf_path)
         if os.path.exists(conf_path) and conf_path not in conf_files:
             conf_files.append(conf_path)
+    if is_sb_child and eff_app_name:
+        sb_img_dir = os.path.join(str(raw_sb_app_dir), "sysbuild", eff_app_name)
+        if os.path.abspath(config_dir) != os.path.abspath(sb_img_dir):
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cand_path = os.path.join(sb_img_dir, "boards", cand_file)
+                tracker.add(cand_path)
+                if os.path.exists(cand_path) and cand_path not in conf_files:
+                    conf_files.append(cand_path)
+
+    # 5b. Shield conf fragments (<shield_dir>/<shield>.conf, boards/<cand>.conf, boards/<shield>/<cand>.conf)
+    shields = _extract_shields(args)
+    if shields or resolved_shields:
+        if resolved_shields is None:
+            zb_val = getattr(args, "zephyr_base", "")
+            zephyr_base_str = (
+                str(zb_val) if isinstance(zb_val, (str, os.PathLike)) else ""
+            )
+            resolved_shields, _ = discovery_utils.resolve_shields(
+                shields,
+                zephyr_base_str,
+                _list_attr(args, "oot_dts_roots"),
+                _list_attr(args, "modules"),
+                tracker=tracker,
+            )
+        for shield_conf in discovery_utils.get_shield_confs(
+            resolved_shields,
+            board_name,
+            board_qualifiers,
+            board_revision,
+            tracker=tracker,
+        ):
+            if shield_conf not in conf_files:
+                conf_files.append(shield_conf)
+
+    # 6. Companion / bootloader EXTRA_CONF_FILE fragments in <sysbuild_app_dir>/sysbuild/
+    if is_sb_child and eff_app_name:
+        sb_dir = os.path.join(str(raw_sb_app_dir), "sysbuild")
+        sb_conf_cands = [os.path.join(sb_dir, f"{eff_app_name}.conf")]
+        if board_revision:
+            sb_conf_cands.append(
+                os.path.join(sb_dir, f"{eff_app_name}_{board_revision}.conf")
+            )
+        for cand_path in sb_conf_cands:
+            tracker.add(cand_path)
+            if os.path.exists(cand_path) and cand_path not in conf_files:
+                conf_files.append(cand_path)
 
     return conf_files
+
+
+def _align_up(num, align):
+    if align <= 1:
+        return num
+    return ((num + align - 1) // align) * align
+
+
+def _get_nvm_partition_geometry(part_node):
+    """Returns (partition_size, erase_block_size, write_block_size) for an EDT partition node."""
+    regs = getattr(part_node, "regs", None) or ()
+    part_size = int(regs[0].size) if regs and getattr(regs[0], "size", None) is not None else None
+
+    nvm_dev = None
+    cur = getattr(part_node, "parent", None)
+    while cur is not None:
+        compats = getattr(cur, "compats", None) or ()
+        if "soc-nv-flash" in compats:
+            nvm_dev = cur
+            break
+        if "fixed-partitions" in compats:
+            nvm_dev = getattr(cur, "parent", None)
+            break
+        cur = getattr(cur, "parent", None)
+
+    erase_size = None
+    write_size = None
+    if nvm_dev is not None:
+        props = getattr(nvm_dev, "props", None) or {}
+        erase_prop = props.get("erase-block-size")
+        if erase_prop is not None and getattr(erase_prop, "val", None) is not None:
+            erase_size = int(erase_prop.val)
+        write_prop = props.get("write-block-size")
+        if write_prop is not None and getattr(write_prop, "val", None) is not None:
+            write_size = int(write_prop.val)
+
+    return part_size, erase_size, write_size
+
+
+def _compute_mcuboot_min_sectors(edt, single_slot=False):
+    """Computes MIN_SECTOR_COUNT matching boot/zephyr/CMakeLists.txt."""
+    if edt is None:
+        return None
+    label2node = getattr(edt, "label2node", None) or {}
+    slot0 = label2node.get("slot0_partition")
+    if slot0 is None:
+        return None
+    slot0_size, erase0, _ = _get_nvm_partition_geometry(slot0)
+    min_sectors = 0
+    if slot0_size and erase0 and erase0 > 0:
+        min_sectors = slot0_size // erase0
+    if not single_slot:
+        slot1 = label2node.get("slot1_partition")
+        if slot1 is not None:
+            slot1_size, erase1, _ = _get_nvm_partition_geometry(slot1)
+            if slot1_size and erase1 and erase1 > 0:
+                min_sectors = max(min_sectors, slot1_size // erase1)
+    return min_sectors if min_sectors > 0 else None
+
+
+def _resolve_sysbuild_yml_path(sb_app_dir, raw_path):
+    """Resolves a conf/overlay path from sysbuild.yml relative to sb_app_dir or workspace root."""
+    if not isinstance(raw_path, str):
+        return None
+    s = raw_path.strip()
+    if not s:
+        return None
+    if s.startswith("//"):
+        rel = s[2:].lstrip(":").replace(":", "/")
+        cur = os.path.abspath(str(sb_app_dir))
+        while True:
+            if any(
+                os.path.isfile(os.path.join(cur, marker))
+                for marker in ("MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE")
+            ):
+                return os.path.join(cur, rel)
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return os.path.join(os.path.abspath(str(sb_app_dir)), rel)
+    if os.path.isabs(s):
+        return s
+    return os.path.join(os.path.abspath(str(sb_app_dir)), s.lstrip(":"))
+
+
+def _read_mcuboot_conf_overrides(
+    board_dir,
+    sb_app_dir,
+    board_name,
+    board_qualifiers,
+    board_revision,
+    *,
+    modules=(),
+    extra_conf_files=(),
+    sysbuild_conf_path=None,
+    mcuboot_helper_names=("mcuboot",),
+    tracker,
+):
+    """Reads MCUboot sector/trailer overrides from module, board, and sysbuild conf files."""
+    cands = []
+    mcuboot_boot_zephyr = None
+    for mod in modules or ():
+        cand_bz = os.path.join(str(mod), "boot", "zephyr")
+        cand_prj = os.path.join(cand_bz, "prj.conf")
+        tracker.add(cand_prj)
+        if os.path.isfile(cand_prj):
+            mcuboot_boot_zephyr = cand_bz
+            break
+
+    sb_img_prj = None
+    if sb_app_dir:
+        sb_dir = os.path.join(str(sb_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, "mcuboot")
+        cand_sb_prj = os.path.join(sb_img_dir, "prj.conf")
+        tracker.add(cand_sb_prj)
+        if os.path.isfile(cand_sb_prj):
+            sb_img_prj = cand_sb_prj
+
+    if sb_img_prj:
+        cands.append(sb_img_prj)
+    elif mcuboot_boot_zephyr:
+        cands.append(os.path.join(mcuboot_boot_zephyr, "prj.conf"))
+
+    if board_dir:
+        cands.append(os.path.join(board_dir, "mcuboot.conf"))
+
+    if sb_img_prj:
+        if board_name:
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cands.append(os.path.join(os.path.dirname(sb_img_prj), "boards", cand_file))
+    elif mcuboot_boot_zephyr and board_name:
+        for cand_file in discovery_utils.get_app_board_override_candidates(
+            board_name, board_qualifiers, board_revision, "conf"
+        ):
+            cands.append(os.path.join(mcuboot_boot_zephyr, "boards", cand_file))
+
+    if sb_app_dir:
+        sb_dir = os.path.join(str(sb_app_dir), "sysbuild")
+        sb_img_dir = os.path.join(sb_dir, "mcuboot")
+        if not sb_img_prj and board_name:
+            for cand_file in discovery_utils.get_app_board_override_candidates(
+                board_name, board_qualifiers, board_revision, "conf"
+            ):
+                cands.append(os.path.join(sb_img_dir, "boards", cand_file))
+        cands.append(os.path.join(sb_dir, "mcuboot.conf"))
+        if board_revision:
+            cands.append(os.path.join(sb_dir, f"mcuboot_{board_revision}.conf"))
+
+    for extra_cf in extra_conf_files or ():
+        if extra_cf and extra_cf not in cands:
+            cands.append(extra_cf)
+
+    state = {
+        "max_sectors_auto": True,
+        "max_img_sectors": None,
+        "swap_save_enctlv": False,
+        "rsa_len": 2048,
+    }
+
+    def _apply_conf_line(line):
+        if not line:
+            return
+        if re.match(r"^#\s*CONFIG_BOOT_MAX_IMG_SECTORS_AUTO\s+is\s+not\s+set\b", line):
+            state["max_sectors_auto"] = False
+            return
+        if re.match(r"^#\s*CONFIG_BOOT_SWAP_SAVE_ENCTLV\s+is\s+not\s+set\b", line):
+            state["swap_save_enctlv"] = False
+            return
+        if line.startswith("#") or "=" not in line:
+            return
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        val = raw_val.split("#", 1)[0].strip()
+        if key == "CONFIG_BOOT_MAX_IMG_SECTORS_AUTO":
+            state["max_sectors_auto"] = (val == "y")
+        elif key == "CONFIG_BOOT_MAX_IMG_SECTORS":
+            try:
+                state["max_img_sectors"] = int(val, 0)
+            except ValueError:
+                pass
+        elif key == "CONFIG_BOOT_SWAP_SAVE_ENCTLV":
+            state["swap_save_enctlv"] = (val == "y")
+        elif key == "CONFIG_BOOT_SIGNATURE_TYPE_RSA_LEN":
+            try:
+                state["rsa_len"] = int(val, 0)
+            except ValueError:
+                pass
+
+    for path in cands:
+        tracker.add(path)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                _apply_conf_line(raw.strip())
+
+    if sysbuild_conf_path:
+        tracker.add(sysbuild_conf_path)
+        if os.path.isfile(sysbuild_conf_path):
+            domains = set(mcuboot_helper_names or ("mcuboot",))
+            domains.add("mcuboot")
+            with open(sysbuild_conf_path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    m_unset = re.match(
+                        r"^#\s*([a-zA-Z0-9_]+)_(CONFIG_[a-zA-Z0-9_]+)\s+is\s+not\s+set\b",
+                        line,
+                    )
+                    if m_unset and m_unset.group(1) in domains:
+                        _apply_conf_line(f"# {m_unset.group(2)} is not set")
+                        continue
+                    m_set = re.match(
+                        r"^([a-zA-Z0-9_]+)_(CONFIG_[a-zA-Z0-9_]+)=(.*)$", line
+                    )
+                    if m_set and m_set.group(1) in domains:
+                        _apply_conf_line(f"{m_set.group(2)}={m_set.group(3)}")
+
+    return (
+        state["max_sectors_auto"],
+        state["max_img_sectors"],
+        state["swap_save_enctlv"],
+        state["rsa_len"],
+    )
+
+
+def compute_mcuboot_footer_sizes(
+    sb_kconf,
+    edt,
+    *,
+    max_sectors_auto=True,
+    max_img_sectors=None,
+    swap_save_enctlv=False,
+    rsa_len=2048,
+):
+    """Computes (ROM_END_OFFSET, MCUBOOT_UPDATE_FOOTER_SIZE) matching MCUboot sysbuild CMake."""
+    if edt is None:
+        return None
+    label2node = getattr(edt, "label2node", None) or {}
+    slot0 = label2node.get("slot0_partition")
+    if slot0 is None:
+        return None
+
+    def sb_bool(name):
+        sym = sb_kconf.syms.get(name)
+        return sym is not None and sym.str_value == "y"
+
+    if not sb_bool("BOOTLOADER_MCUBOOT"):
+        return None
+
+    is_single = sb_bool("MCUBOOT_MODE_SINGLE_APP")
+    is_single_ram = sb_bool("MCUBOOT_MODE_SINGLE_APP_RAM_LOAD")
+    is_fw_updater = sb_bool("MCUBOOT_MODE_FIRMWARE_UPDATER")
+    is_swap_scratch = sb_bool("MCUBOOT_MODE_SWAP_SCRATCH")
+    is_swap_move = sb_bool("MCUBOOT_MODE_SWAP_USING_MOVE") or sb_bool(
+        "MCUBOOT_MODE_SWAP_WITHOUT_SCRATCH"
+    )
+    is_swap_offset = sb_bool("MCUBOOT_MODE_SWAP_USING_OFFSET")
+    is_upgrade_only = sb_bool("MCUBOOT_MODE_OVERWRITE_ONLY")
+    is_direct_xip = sb_bool("MCUBOOT_MODE_DIRECT_XIP") or sb_bool(
+        "MCUBOOT_MODE_DIRECT_XIP_WITH_REVERT"
+    )
+    is_ram_load = sb_bool("MCUBOOT_MODE_RAM_LOAD") or sb_bool(
+        "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT"
+    )
+
+    if is_single_ram or not any((
+        is_single,
+        is_fw_updater,
+        is_swap_scratch,
+        is_swap_move,
+        is_swap_offset,
+        is_upgrade_only,
+        is_direct_xip,
+        is_ram_load,
+    )):
+        return (0, 0)
+
+    _, erase0, write0 = _get_nvm_partition_geometry(slot0)
+    erase1 = None
+    write1 = None
+    if not is_single:
+        slot1 = label2node.get("slot1_partition")
+        if slot1 is not None:
+            _, erase1, write1 = _get_nvm_partition_geometry(slot1)
+
+    defined_erases = [x for x in (erase0, erase1) if x is not None and x > 0]
+    erase_size = max(defined_erases) if defined_erases else 1
+    defined_writes = [x for x in (write0, write1) if x is not None and x > 0]
+    write_size = max(defined_writes) if defined_writes else 8
+    max_align_size = max(8, write_size)
+
+    boot_magic_size = _align_up(16, write_size)
+    if sb_bool("BOOT_SIGNATURE_TYPE_RSA"):
+        boot_tlv_estimate = 464 if rsa_len == 3072 else 336
+    elif sb_bool("BOOT_SIGNATURE_TYPE_ECDSA_P256"):
+        boot_tlv_estimate = 150
+    elif sb_bool("BOOT_SIGNATURE_TYPE_ED25519"):
+        boot_tlv_estimate = 144
+    else:
+        boot_tlv_estimate = 40
+
+    key_size = 0
+    if sb_bool("BOOT_ENCRYPTION"):
+        boot_enc_key_size = 16
+        if swap_save_enctlv and not is_single:
+            if sb_bool("BOOT_SIGNATURE_TYPE_RSA"):
+                key_size = 256
+            elif sb_bool("BOOT_SIGNATURE_TYPE_ECDSA_P256"):
+                key_size = 65 + 32 + boot_enc_key_size
+            elif sb_bool("BOOT_SIGNATURE_TYPE_ED25519"):
+                key_size = 32 + 32 + boot_enc_key_size
+            else:
+                key_size = boot_enc_key_size
+        else:
+            key_size = boot_enc_key_size
+        key_size = _align_up(key_size, max_align_size) * 2
+
+    boot_swap_data_size = 0 if (is_single or is_fw_updater) else max_align_size * 4
+
+    slot_min_sectors = _compute_mcuboot_min_sectors(edt, single_slot=is_single) or 0
+    if max_sectors_auto and slot_min_sectors > 0:
+        sectors = slot_min_sectors
+    elif not max_sectors_auto and max_img_sectors:
+        sectors = max_img_sectors
+    else:
+        sectors = 128
+
+    if is_swap_scratch or is_swap_move:
+        boot_status_data_size = sectors * (3 * write_size)
+    elif is_swap_offset:
+        boot_status_data_size = sectors * (2 * write_size)
+    else:
+        boot_status_data_size = 0
+
+    trailer_size = (
+        key_size + boot_magic_size + boot_swap_data_size + boot_status_data_size
+    )
+    if is_swap_move or is_swap_offset:
+        trailer_size = _align_up(trailer_size, erase_size)
+
+    required_size = trailer_size + boot_tlv_estimate
+    if is_single or is_fw_updater:
+        required_upgrade_size = 0
+    else:
+        required_upgrade_size = (
+            boot_magic_size + boot_swap_data_size + boot_status_data_size
+        )
+        if is_swap_move or is_swap_offset:
+            required_upgrade_size = _align_up(required_upgrade_size, erase_size)
+
+    if is_swap_move:
+        required_size += erase_size
+        required_upgrade_size += erase_size
+
+    return (required_size, required_upgrade_size)
 
 
 def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
@@ -813,12 +1692,12 @@ def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_DIRECT_XIP_WITH_REVERT", True)
             elif sb_bool("MCUBOOT_MODE_RAM_LOAD"):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_RAM_LOAD", True)
-                if "MCUBOOT_RAMLOAD_ALLOW_XIP" in sb_kconf.syms and not sb_bool("MCUBOOT_RAMLOAD_ALLOW_XIP"):
+                if not sb_bool("MCUBOOT_RAM_LOAD_ALLOW_XIP"):
                     set_bool("XIP", False)
                     set_int("FLASH_SIZE", 0)
             elif sb_bool("MCUBOOT_MODE_RAM_LOAD_WITH_REVERT"):
                 set_bool("MCUBOOT_BOOTLOADER_MODE_RAM_LOAD_WITH_REVERT", True)
-                if "MCUBOOT_RAMLOAD_ALLOW_XIP" in sb_kconf.syms and not sb_bool("MCUBOOT_RAMLOAD_ALLOW_XIP"):
+                if not sb_bool("MCUBOOT_RAM_LOAD_ALLOW_XIP"):
                     set_bool("XIP", False)
                     set_int("FLASH_SIZE", 0)
             elif sb_bool("MCUBOOT_MODE_SINGLE_APP_RAM_LOAD"):
@@ -909,7 +1788,16 @@ def translate_sysbuild_kconfig_to_domain(sb_kconf, image_type):
     return lines
 
 
-def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *, tracker):
+def generate_sysbuild_forced_config(
+    zephyr_base,
+    args,
+    output_dir,
+    board_dir,
+    *,
+    tracker,
+    edt=None,
+    mcuboot_footer_out=None,
+):
     """Evaluates share/sysbuild/Kconfig and writes .config.sysbuild if applicable."""
     sysbuild_kconfig = os.path.join(zephyr_base, "share", "sysbuild", "Kconfig")
     tracker.add(sysbuild_kconfig)
@@ -918,23 +1806,32 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
 
     raw_app_name = getattr(args, "app_name", "")
     app_name = raw_app_name if isinstance(raw_app_name, str) else ""
+    raw_helper_name = getattr(args, "helper_name", "")
+    helper_name = raw_helper_name if isinstance(raw_helper_name, str) else ""
     abs_app_dir = os.path.abspath(args.app_dir).replace("\\", "/")
     abs_zephyr_base = os.path.abspath(zephyr_base).replace("\\", "/").rstrip("/")
     is_in_tree_test_or_sample = abs_app_dir.startswith(
         (abs_zephyr_base + "/tests/", abs_zephyr_base + "/samples/")
     )
+    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
+    has_parent_sb_app = _is_sysbuild_child_domain(
+        args.app_dir, raw_sb_app_dir, helper_name
+    )
     if not is_in_tree_test_or_sample and (
         app_name == "mcuboot"
-        or os.path.basename(abs_app_dir) == "mcuboot"
-        or abs_app_dir.endswith("/mcuboot/boot/zephyr")
+        or helper_name == "mcuboot"
+        or _is_mcuboot_app_dir(abs_app_dir)
     ):
         image_type = "BOOTLOADER"
-    elif not is_in_tree_test_or_sample and app_name == "firmware_loader":
+    elif not is_in_tree_test_or_sample and (
+        app_name == "firmware_loader" or helper_name == "firmware_loader"
+    ):
         image_type = "FIRMWARE_LOADER"
+    elif has_parent_sb_app:
+        image_type = "COMPANION"
     else:
         image_type = "MAIN"
 
-    raw_sb_app_dir = getattr(args, "sysbuild_app_dir", None)
     sb_app_dir = (
         raw_sb_app_dir
         if isinstance(raw_sb_app_dir, str) and raw_sb_app_dir
@@ -959,20 +1856,36 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
 
     has_sysbuild_yml = False
     uses_mcuboot = image_type == "BOOTLOADER"
+    merged_helpers = {}
     for yml_cand in sysbuild_yml_candidates:
         if os.path.exists(yml_cand):
-            has_sysbuild_yml = True
             try:
                 import yaml
                 with open(yml_cand, "r", encoding="utf-8") as yf:
                     ydata = yaml.safe_load(yf)
-                if isinstance(ydata, dict) and isinstance(ydata.get("helpers"), dict):
+                if (
+                    isinstance(ydata, dict)
+                    and isinstance(ydata.get("helpers"), dict)
+                    and ydata["helpers"]
+                ):
+                    has_sysbuild_yml = True
                     for h_name, h_cfg in ydata["helpers"].items():
-                        h_target = h_cfg.get("target", "") if isinstance(h_cfg, dict) else ""
-                        if "mcuboot" in str(h_name).lower() or "mcuboot" in str(h_target).lower():
-                            uses_mcuboot = True
+                        merged_helpers[h_name] = h_cfg
             except Exception:
                 pass
+
+    mcuboot_helper_names = []
+    mcuboot_extra_confs = []
+    for h_name, h_cfg in merged_helpers.items():
+        h_target = h_cfg.get("target", "") if isinstance(h_cfg, dict) else ""
+        if "mcuboot" in str(h_name).lower() or "mcuboot" in str(h_target).lower():
+            uses_mcuboot = True
+            mcuboot_helper_names.append(str(h_name))
+            if isinstance(h_cfg, dict) and isinstance(h_cfg.get("conf_fragments"), list):
+                for cf in h_cfg["conf_fragments"]:
+                    resolved_cf = _resolve_sysbuild_yml_path(sb_app_dir, cf)
+                    if resolved_cf and resolved_cf not in mcuboot_extra_confs:
+                        mcuboot_extra_confs.append(resolved_cf)
 
     raw_forced_fragments = getattr(args, "forced_conf_fragments", None)
     has_forced_fragments = (
@@ -1035,6 +1948,39 @@ def generate_sysbuild_forced_config(zephyr_base, args, output_dir, board_dir, *,
             os.environ["APPLICATION_SOURCE_DIR"] = prev_app_src_dir
 
     lines = translate_sysbuild_kconfig_to_domain(sb_kconf, image_type)
+    if image_type == "MAIN" and edt is not None and _is_enabled(sb_kconf, "BOOTLOADER_MCUBOOT"):
+        max_sectors_auto, max_img_sectors, swap_save_enctlv, rsa_len = (
+            _read_mcuboot_conf_overrides(
+                board_dir,
+                sb_app_dir,
+                board_name,
+                board_qualifiers,
+                board_revision,
+                modules=_list_attr(args, "modules"),
+                extra_conf_files=mcuboot_extra_confs,
+                sysbuild_conf_path=app_sysbuild_conf,
+                mcuboot_helper_names=mcuboot_helper_names or ("mcuboot",),
+                tracker=tracker,
+            )
+        )
+        footer_sizes = compute_mcuboot_footer_sizes(
+            sb_kconf,
+            edt,
+            max_sectors_auto=max_sectors_auto,
+            max_img_sectors=max_img_sectors,
+            swap_save_enctlv=swap_save_enctlv,
+            rsa_len=rsa_len,
+        )
+        if footer_sizes is not None:
+            rom_end_offset, update_footer_size = footer_sizes
+            if isinstance(mcuboot_footer_out, dict):
+                mcuboot_footer_out["rom_end_offset"] = rom_end_offset
+                mcuboot_footer_out["update_footer_size"] = update_footer_size
+            else:
+                lines.append(f"CONFIG_ROM_END_OFFSET=0x{rom_end_offset:x}")
+                lines.append(
+                    f"CONFIG_MCUBOOT_UPDATE_FOOTER_SIZE=0x{update_footer_size:x}"
+                )
     if not lines:
         return None
 
@@ -1124,6 +2070,16 @@ def _get_zvfs_open_size(kconf):
     return max(open_max, add_size_sum)
 
 
+def _get_k_heap_mem_pool_size(kconf):
+    if not _is_enabled(kconf, "KERNEL_MEM_POOL"):
+        return 0
+    heap_size = _get_int(kconf, "HEAP_MEM_POOL_SIZE")
+    if _is_enabled(kconf, "HEAP_MEM_POOL_IGNORE_MIN"):
+        return heap_size
+    add_size_sum = _sum_kconfig_prefix(kconf, "HEAP_MEM_POOL_ADD_SIZE_")
+    return max(heap_size, add_size_sum)
+
+
 def generate_bazel_build(args, kconf, output_dir, kconfiglib):
     resolved_arch = "arm"
     for a in SUPPORTED_ARCHITECTURES:
@@ -1157,12 +2113,26 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
     target_name = kconfig_utils.sanitize_name_for_target(soc_name)
     print(f"DEBUG: soc_name={soc_name}, target_name={target_name}")
 
+    has_app_version_h = os.path.isfile(
+        os.path.join(output_dir, "zephyr", "app_version.h")
+    )
+    exported = [
+        '"zephyr/autoconf.h"',
+        '"zephyr/devicetree_generated.h"',
+        '".config"',
+        '"edt.pickle"',
+    ]
+    autoconf_hdrs = ['"zephyr/autoconf.h"']
+    if has_app_version_h:
+        exported.append('"zephyr/app_version.h"')
+        autoconf_hdrs.append('"zephyr/app_version.h"')
+
     with open(os.path.join(output_dir, "BUILD.bazel"), "w") as f:
         f.write('load("@rules_cc//cc:defs.bzl", "cc_library")\n')
         f.write('load("@zephyr//bazel:cc_library.bzl", "zephyr_cc_library")\n')
         f.write('load("@bazel_skylib//rules/directory:directory.bzl", "directory")\n')
         f.write('package(default_visibility = ["//visibility:public"])\n\n')
-        f.write('exports_files(["zephyr/autoconf.h", "zephyr/devicetree_generated.h", ".config", "edt.pickle"])\n\n')
+        f.write(f'exports_files([{", ".join(exported)}])\n\n')
 
         f.write('cc_library(\n')
         f.write('    name = "devicetree_generated",\n')
@@ -1172,14 +2142,16 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
 
         f.write('cc_library(\n')
         f.write('    name = "autoconf_library",\n')
-        f.write('    hdrs = ["zephyr/autoconf.h"],\n')
+        f.write(f'    hdrs = [{", ".join(autoconf_hdrs)}],\n')
+        if has_app_version_h:
+            f.write('    defines = ["HAS_APP_VERSION=1"],\n')
         f.write('    includes = ["zephyr", "."],\n')
         f.write('    deps = [":devicetree_generated"],\n')
         f.write(')\n\n')
 
         f.write('directory(\n')
         f.write('    name = "autoconf_dir",\n')
-        f.write('    srcs = ["zephyr/autoconf.h"],\n')
+        f.write(f'    srcs = [{", ".join(autoconf_hdrs)}],\n')
         f.write(')\n\n')
 
         f.write('zephyr_cc_library(\n')
@@ -1273,7 +2245,7 @@ def generate_bazel_build(args, kconf, output_dir, kconfiglib):
             f.write('    actual = ":zc_target_platform_%s",\n' % variant)
             f.write(')\n\n')
 
-def _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
+def _can_reuse_kconfig_dts(args, zephyr_base, board_dir, extra_roots=()):
     kconfig_dts_file = getattr(args, "kconfig_dts_file", None)
     if not (
         isinstance(kconfig_dts_file, (str, os.PathLike))
@@ -1283,15 +2255,15 @@ def _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
     shared_bindings = set()
     for root in (
         [zephyr_base]
-        + list(getattr(args, "modules", None) or [])
-        + list(getattr(args, "oot_dts_roots", None) or [])
+        + _list_attr(args, "modules")
+        + _list_attr(args, "oot_dts_roots")
     ):
         for rel in ("zephyr/dts/bindings", "dts/bindings"):
             bdir = Path(root) / rel
             if bdir.exists():
                 shared_bindings.add(bdir.resolve())
                 break
-    for extra_root in (getattr(args, "app_dir", None), board_dir):
+    for extra_root in (getattr(args, "app_dir", None), board_dir, *extra_roots):
         if not isinstance(extra_root, (str, os.PathLike)) or not extra_root:
             continue
         for rel in ("zephyr/dts/bindings", "dts/bindings"):
@@ -1313,6 +2285,7 @@ def run_kconfig_in_process(
     tracker,
     edt=None,
     forced_input_configs=False,
+    conditional_hex_overrides=None,
 ):
     """Evaluates Kconfig in-process in a single pass with validation checks."""
     kconfig_dir = os.path.abspath(os.path.join(zephyr_base, "scripts", "kconfig"))
@@ -1362,6 +2335,12 @@ def run_kconfig_in_process(
             for config in conf_files[1:]:
                 kconf.load_config(config, replace=False)
 
+        if conditional_hex_overrides:
+            for sym_name, int_val in conditional_hex_overrides.items():
+                sym = kconf.syms.get(sym_name)
+                if sym is not None and sym.visibility > 0:
+                    sym.set_value(f"0x{int_val:x}")
+
         kconfig.check_no_promptless_assign(kconf)
         kconfig.check_assigned_sym_values(kconf)
         kconfig.check_assigned_choice_values(kconf)
@@ -1402,6 +2381,47 @@ def run_kconfig_in_process(
         kconfigfunctions.edtlib = None
 
 
+def _filter_visible_hex_overrides(
+    zephyr_base, kconfig_root, conf_files, conditional_hex_overrides, *, edt=None
+):
+    """Returns only overrides whose Kconfig symbol has visibility > 0."""
+    if not conditional_hex_overrides or not os.path.isfile(kconfig_root):
+        return {}
+    kconfig_dir = os.path.abspath(os.path.join(zephyr_base, "scripts", "kconfig"))
+    if kconfig_dir not in sys.path:
+        sys.path.insert(0, kconfig_dir)
+    saved_edt_pickle = os.environ.pop("EDT_PICKLE", None) if edt is not None else None
+    try:
+        import kconfigfunctions
+        import kconfiglib
+    finally:
+        if saved_edt_pickle is not None:
+            os.environ["EDT_PICKLE"] = saved_edt_pickle
+
+    prev_edt = getattr(kconfigfunctions, "edt", None)
+    prev_edtlib = getattr(kconfigfunctions, "edtlib", None)
+    try:
+        if edt is not None:
+            kconfigfunctions.edt = edt
+            kconfigfunctions.edtlib = inspect.getmodule(edt)
+        kconf_probe = kconfiglib.Kconfig(
+            kconfig_root, warn_to_stderr=False, suppress_traceback=True
+        )
+        if conf_files:
+            kconf_probe.load_config(conf_files[0])
+            for cfg in conf_files[1:]:
+                kconf_probe.load_config(cfg, replace=False)
+        visible = {}
+        for sym_name, int_val in conditional_hex_overrides.items():
+            sym = kconf_probe.syms.get(sym_name)
+            if sym is not None and sym.visibility > 0:
+                visible[sym_name] = int_val
+        return visible
+    finally:
+        kconfigfunctions.edt = prev_edt
+        kconfigfunctions.edtlib = prev_edtlib
+
+
 def main():
     args = parse_args()
 
@@ -1433,8 +2453,22 @@ def main():
         for frag in args.conf_fragments:
             tracker.add(frag)
 
+        resolved_shields, shield_dirs = discovery_utils.resolve_shields(
+            _extract_shields(args),
+            zephyr_base,
+            _list_attr(args, "oot_dts_roots"),
+            _list_attr(args, "modules"),
+            tracker=tracker,
+        )
         merged_dts_path, dts_roots = preprocess_dts(
-            args, zephyr_base, tmp_dir, board_dir, tracker=tracker, rel_base_dir=output_dir
+            args,
+            zephyr_base,
+            tmp_dir,
+            board_dir,
+            tracker=tracker,
+            rel_base_dir=output_dir,
+            resolved_shields=resolved_shields,
+            shield_dirs=shield_dirs,
         )
         edt = generate_edt_pickle(
             zephyr_base,
@@ -1450,7 +2484,9 @@ def main():
             tracker=tracker,
             edt=edt,
         )
-        if _can_reuse_kconfig_dts(args, zephyr_base, board_dir):
+        if _can_reuse_kconfig_dts(
+            args, zephyr_base, board_dir, extra_roots=dts_roots
+        ):
             tracker.add(
                 os.path.join(
                     zephyr_base,
@@ -1470,8 +2506,15 @@ def main():
                 tracker=tracker,
             )
 
-        conf_files = get_conf_files(args, board_dir, tracker=tracker)
-        conf_files.extend(args.conf_fragments)
+        conf_files = get_conf_files(
+            args, board_dir, tracker=tracker, resolved_shields=resolved_shields
+        )
+        seen_real_confs = {os.path.realpath(c) for c in conf_files}
+        for frag in args.conf_fragments:
+            real_frag = os.path.realpath(frag)
+            if real_frag not in seen_real_confs:
+                conf_files.append(frag)
+                seen_real_confs.add(real_frag)
 
         os.makedirs(os.path.join(output_dir, "zephyr"), exist_ok=True)
 
@@ -1486,11 +2529,28 @@ def main():
             tracker.add(frag)
             if os.path.exists(frag) and frag not in forced_conf_files:
                 forced_conf_files.append(frag)
+        mcuboot_footer_out = {}
         sysbuild_forced_conf = generate_sysbuild_forced_config(
-            zephyr_base, args, tmp_dir, board_dir, tracker=tracker
+            zephyr_base,
+            args,
+            tmp_dir,
+            board_dir,
+            tracker=tracker,
+            edt=edt,
+            mcuboot_footer_out=mcuboot_footer_out,
         )
         if sysbuild_forced_conf:
             forced_conf_files.append(sysbuild_forced_conf)
+
+        conditional_hex_overrides = {}
+        if "rom_end_offset" in mcuboot_footer_out:
+            conditional_hex_overrides["ROM_END_OFFSET"] = (
+                mcuboot_footer_out["rom_end_offset"]
+            )
+        if "update_footer_size" in mcuboot_footer_out:
+            conditional_hex_overrides["MCUBOOT_UPDATE_FOOTER_SIZE"] = (
+                mcuboot_footer_out["update_footer_size"]
+            )
 
         kconfig_root = os.path.join(zephyr_base, "Kconfig")
         app_kconfig = os.path.join(args.app_dir, "Kconfig")
@@ -1511,8 +2571,21 @@ def main():
                 tracker=tracker,
                 edt=edt,
                 forced_input_configs=bool(forced_conf_files),
+                conditional_hex_overrides=conditional_hex_overrides,
             )
         else:
+            if conditional_hex_overrides and sysbuild_forced_conf:
+                visible_overrides = _filter_visible_hex_overrides(
+                    zephyr_base,
+                    kconfig_root,
+                    conf_files + forced_conf_files,
+                    conditional_hex_overrides,
+                    edt=edt,
+                )
+                if visible_overrides:
+                    with open(sysbuild_forced_conf, "a", encoding="utf-8") as f:
+                        for sym_name, int_val in visible_overrides.items():
+                            f.write(f"CONFIG_{sym_name}=0x{int_val:x}\n")
             env = os.environ.copy()
             tracker.add(kconfig_py)
             tmp_config_path = os.path.join(tmp_dir, ".config")
@@ -1556,9 +2629,19 @@ def main():
         with open(autoconf_out, "a") as f:
             f.write(f'#define APP_NAME "{args.app_name}"\n')
 
+        min_sector_count = None
+        if _is_enabled(kconf, "BOOT_MAX_IMG_SECTORS_AUTO"):
+            min_sector_count = _compute_mcuboot_min_sectors(
+                edt,
+                single_slot=_is_enabled(kconf, "SINGLE_APPLICATION_SLOT")
+                or _is_enabled(kconf, "SINGLE_APPLICATION_SLOT_RAM_LOAD"),
+            )
+
         extra_autoconf_defines = [
+            ("K_HEAP_MEM_POOL_SIZE", _get_k_heap_mem_pool_size(kconf)),
             ("ZVFS_EVENTFD_SIZE", _get_zvfs_eventfd_size(kconf)),
             ("ZVFS_OPEN_SIZE", _get_zvfs_open_size(kconf)),
+            ("MIN_SECTOR_COUNT", min_sector_count),
         ]
         if any(val is not None for _, val in extra_autoconf_defines):
             with open(autoconf_out, "a") as f:
@@ -1566,6 +2649,9 @@ def main():
                     if macro_val is not None:
                         f.write(f"#define {macro_name} {macro_val}\n")
 
+        generate_app_version_header(
+            zephyr_base, args.app_dir, output_dir, tracker=tracker
+        )
         generate_config_c(kconf, output_dir, args)
         generate_bazel_build(args, kconf, output_dir, kconfiglib)
 

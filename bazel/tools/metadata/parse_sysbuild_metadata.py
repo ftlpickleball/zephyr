@@ -47,20 +47,45 @@ def parse_sysbuild_yaml(file_path):
 
 def _normalize_overlay_path(app_pkg, ov):
     if ov.startswith("//"):
-        return ov[2:].replace(":", "/")
+        return ov[2:].lstrip(":").replace(":", "/")
     if not ov.startswith("/"):
         return f"{app_pkg}/{ov.lstrip(':')}"
     return ov
 
 
+def _normalize_shields_field(raw_shields):
+    if isinstance(raw_shields, str):
+        items = re.split(r"[;,\s]+", raw_shields.strip())
+    elif isinstance(raw_shields, list):
+        items = []
+        for entry in raw_shields:
+            if isinstance(entry, str):
+                items.extend(re.split(r"[;,\s]+", entry.strip()))
+    else:
+        return []
+    result = []
+    for item in items:
+        if item and item not in result:
+            result.append(item)
+    return result
+
+
 def _parse_sysbuild_dict(content, app_pkg):
     if not isinstance(content, dict):
-        return [], {}
+        return [], [], [], {}
     overlays = []
     if isinstance(content.get("overlays"), list):
         overlays = [
             _normalize_overlay_path(app_pkg, ov) for ov in content["overlays"]
         ]
+    conf_fragments = []
+    if isinstance(content.get("conf_fragments"), list):
+        conf_fragments = [
+            _normalize_overlay_path(app_pkg, cf)
+            for cf in content["conf_fragments"]
+            if isinstance(cf, str) and cf.strip()
+        ]
+    shields = _normalize_shields_field(content.get("shields"))
     helpers = {}
     if isinstance(content.get("helpers"), dict):
         helpers = {
@@ -71,7 +96,7 @@ def _parse_sysbuild_dict(content, app_pkg):
         if top_cond:
             for h in helpers.values():
                 h.setdefault("condition", top_cond)
-    return overlays, helpers
+    return overlays, conf_fragments, shields, helpers
 
 
 _MCUBOOT_MODE_BOOTLOADER_MAP = {
@@ -100,7 +125,6 @@ _MCUBOOT_MODE_BOOTLOADER_MAP = {
 _RAM_LOAD_MODES = frozenset({
     "MCUBOOT_MODE_RAM_LOAD",
     "MCUBOOT_MODE_RAM_LOAD_WITH_REVERT",
-    "MCUBOOT_MODE_SINGLE_APP_RAM_LOAD",
 })
 
 _BOOT_SIGNATURE_OPTIONS = frozenset({
@@ -147,7 +171,7 @@ def process_sysbuild_conf(file_path):
     # BOOTLOADER_image_default.cmake so main and mcuboot images receive only
     # their own valid Kconfig symbols.
     swap_using_offset = sb_dict.get("MCUBOOT_SWAP_USING_OFFSET") == "y"
-    ramload_allow_xip = sb_dict.get("MCUBOOT_RAMLOAD_ALLOW_XIP") == "y"
+    ram_load_allow_xip = sb_dict.get("MCUBOOT_RAM_LOAD_ALLOW_XIP") == "y"
     fw_updater_boot_mode = (
         sb_dict.get("MCUBOOT_MODE_FIRMWARE_UPDATER_BOOT_MODE_ENTRANCE") == "y"
         or sb_dict.get("MCUBOOT_FIRMWARE_UPDATER_BOOT_MODE_ENTRANCE") == "y"
@@ -197,7 +221,7 @@ def process_sysbuild_conf(file_path):
             if (
                 value == "y"
                 and option in _RAM_LOAD_MODES
-                and not ramload_allow_xip
+                and not ram_load_allow_xip
             ):
                 fragments["main"].append("CONFIG_XIP=n")
                 fragments["main"].append("CONFIG_FLASH_SIZE=0")
@@ -295,15 +319,25 @@ def main(argv=None):
             "board_helpers": {},
             "overlays": [],
             "board_overlays": {},
+            "conf_fragments": [],
+            "board_conf_fragments": {},
+            "shields": [],
+            "board_shields": {},
         }
 
         global_file = os.path.join(app_path, "sysbuild.yml")
         deps.add_file(global_file)
         if os.path.exists(global_file):
             content = parse_sysbuild_yaml(global_file)
-            overlays, helpers = _parse_sysbuild_dict(content, app_pkg)
+            overlays, conf_frags, shields, helpers = _parse_sysbuild_dict(
+                content, app_pkg
+            )
             if overlays:
                 app_graph["overlays"] = overlays
+            if conf_frags:
+                app_graph["conf_fragments"] = conf_frags
+            if shields:
+                app_graph["shields"] = shields
             if helpers:
                 app_graph["helpers"] = helpers
 
@@ -320,9 +354,15 @@ def main(argv=None):
                 filename = os.path.basename(board_file)
                 board_name = filename.replace(".sysbuild.yml", "")
                 content = parse_sysbuild_yaml(board_file)
-                overlays, helpers = _parse_sysbuild_dict(content, app_pkg)
+                overlays, conf_frags, shields, helpers = _parse_sysbuild_dict(
+                    content, app_pkg
+                )
                 if overlays:
                     app_graph["board_overlays"][board_name] = overlays
+                if conf_frags:
+                    app_graph["board_conf_fragments"][board_name] = conf_frags
+                if shields:
+                    app_graph["board_shields"][board_name] = shields
                 if helpers:
                     app_graph["board_helpers"][board_name] = helpers
 
@@ -331,6 +371,10 @@ def main(argv=None):
             or app_graph["board_helpers"]
             or app_graph["overlays"]
             or app_graph["board_overlays"]
+            or app_graph["conf_fragments"]
+            or app_graph["board_conf_fragments"]
+            or app_graph["shields"]
+            or app_graph["board_shields"]
         ):
             raw_metadata[app_pkg] = app_graph
 
@@ -348,6 +392,9 @@ def main(argv=None):
             continue
 
         app_graph = raw_metadata[app_pkg]
+        if not app_graph["helpers"] and not app_graph["board_helpers"]:
+            continue
+
         app_fragments = translated_confs.get(app_pkg, {})
         kconfig_sysbuild = os.path.join(app_path, "Kconfig.sysbuild")
         deps.add_file(kconfig_sysbuild)
@@ -463,6 +510,7 @@ def main(argv=None):
 
                 conf_fragments = []
                 dtc_overlays = []
+                has_sysbuild_app_overlay = False
                 for img_name in image_names:
                     for rel_cand in [
                         os.path.join("sysbuild", img_name, "prj.conf"),
@@ -475,30 +523,71 @@ def main(argv=None):
                         if probe_candidate(rel_cand) and rel_cand not in conf_fragments:
                             conf_fragments.append(rel_cand)
 
+                    # Probe sysbuild/<image>/app.overlay so deps tracking and
+                    # custom repo detection still see it, without appending it
+                    # to dtc_overlays (which would bypass discover_overlays()'s
+                    # fallback-only precedence when board/sysbuild overlays exist).
+                    if probe_candidate(
+                        os.path.join("sysbuild", img_name, "app.overlay")
+                    ):
+                        has_sysbuild_app_overlay = True
+
                     for rel_cand in [
-                        os.path.join("sysbuild", img_name, "app.overlay"),
-                        os.path.join("sysbuild", f"{img_name}.overlay"),
                         *[
                             os.path.join("sysbuild", img_name, "boards", f"{b}.overlay")
                             for b in board_candidates
                         ],
+                        os.path.join("sysbuild", f"{img_name}.overlay"),
                     ]:
                         if probe_candidate(rel_cand) and rel_cand not in dtc_overlays:
                             dtc_overlays.append(rel_cand)
 
+                is_mcuboot_target = "mcuboot" in str(helper_target).lower()
                 helper_fragment = app_fragments.get(helper_name, "")
                 if not helper_fragment and target_app_name:
                     helper_fragment = app_fragments.get(target_app_name, "")
+                if not helper_fragment and is_mcuboot_target:
+                    helper_fragment = app_fragments.get("mcuboot", "")
+                norm_parent_pkg = app_pkg.lstrip("/")
+                norm_helper_pkg = (
+                    str(helper_target).split(":", 1)[0].lstrip("/")
+                    if not str(helper_target).startswith("@")
+                    else ""
+                )
+                shares_parent_pkg = bool(
+                    norm_parent_pkg and norm_helper_pkg == norm_parent_pkg
+                )
+                helper_shields = _normalize_shields_field(
+                    helper_config.get("shields")
+                )
+                if isinstance(helper_config.get("conf_fragments"), list):
+                    for cf in helper_config["conf_fragments"]:
+                        if isinstance(cf, str) and cf.strip():
+                            s_cf = cf.strip()
+                            rel_cf = s_cf if s_cf.startswith(("/", "//")) else s_cf.lstrip(":")
+                            if rel_cf not in conf_fragments:
+                                conf_fragments.append(rel_cf)
+                if isinstance(helper_config.get("overlays"), list):
+                    for ov in helper_config["overlays"]:
+                        if isinstance(ov, str) and ov.strip():
+                            s_ov = ov.strip()
+                            rel_ov = s_ov if s_ov.startswith(("/", "//")) else s_ov.lstrip(":")
+                            if rel_ov not in dtc_overlays:
+                                dtc_overlays.append(rel_ov)
 
                 if (
                     conf_fragments
                     or dtc_overlays
+                    or has_sysbuild_app_overlay
                     or helper_fragment
+                    or helper_shields
                     or has_kconfig_sysbuild
+                    or shares_parent_pkg
                     or (
                         has_sysbuild_conf
                         and (
-                            helper_name in ("mcuboot", "firmware_loader")
+                            is_mcuboot_target
+                            or helper_name in ("mcuboot", "firmware_loader")
                             or target_app_name in ("mcuboot", "firmware_loader")
                         )
                     )
@@ -510,7 +599,7 @@ def main(argv=None):
                     safe_board = sanitize_board_id(helper_board_id)
                     repo_name = f"zc_{path_hash}_{safe_board}"
 
-                    repos_to_declare.append({
+                    repo_entry = {
                         "name": repo_name,
                         "app_label": helper_target,
                         "board_id": helper_board_id,
@@ -520,7 +609,10 @@ def main(argv=None):
                         "extra_kconfig": helper_fragment,
                         "parent_app": app_pkg,
                         "helper_name": helper_name,
-                    })
+                    }
+                    if helper_shields:
+                        repo_entry["shields"] = helper_shields
+                    repos_to_declare.append(repo_entry)
 
     results = {
         "raw_metadata": raw_metadata,

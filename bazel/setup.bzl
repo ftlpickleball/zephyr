@@ -218,53 +218,71 @@ def _version_header_impl(ctx):
     version_content = ctx.read(version_file)
     template_content = ctx.read(version_template)
 
-    # Extract version components using string manipulation
+    # Extract version components matching cmake/modules/version.cmake.
     version_major = 0
     version_minor = 0
     patchlevel = 0
     version_tweak = 0
+    version_extra = ""
     for line in version_content.splitlines():
         if line.startswith("VERSION_MAJOR"):
-            version_major = int(line.split("=")[1].strip())
+            version_major = int(line.split("=", 1)[1].strip())
         elif line.startswith("VERSION_MINOR"):
-            version_minor = int(line.split("=")[1].strip())
+            version_minor = int(line.split("=", 1)[1].strip())
         elif line.startswith("PATCHLEVEL"):
-            patchlevel = int(line.split("=")[1].strip())
+            patchlevel = int(line.split("=", 1)[1].strip())
         elif line.startswith("VERSION_TWEAK"):
-            version_tweak = int(line.split("=")[1].strip())
+            version_tweak = int(line.split("=", 1)[1].strip())
+        elif line.startswith("EXTRAVERSION"):
+            version_extra = line.split("=", 1)[1].strip()
 
     version_type = ctx.attr.VERSION_TYPE
     zephyr_version_code = (version_major << 16) | (version_minor << 8) | patchlevel
-    kernelversion = (zephyr_version_code << 8) | version_tweak
-    kernelversion_hex = "0x%x" % kernelversion
-    kernel_version_number_hex = "0x%x" % zephyr_version_code
-    kernel_version_major = version_major
-    kernel_version_minor = version_minor
-    kernel_patchlevel = patchlevel
-    kernel_version_tweak = version_tweak
-    kernel_version_string = "{}.{}.{}-{}".format(version_major, version_minor, patchlevel, version_tweak)
-    kernel_version_extended_string = kernel_version_string + "+0"
-    kernel_version_tweak_string = "{}.{}.{}-0".format(version_major, version_minor, patchlevel)
-    build_version_name = "BUILD_VERSION"
+    version_num = (zephyr_version_code << 8) | version_tweak
+    without_tweak = "{}.{}.{}".format(version_major, version_minor, patchlevel)
+    with_tweak = "{}+{}".format(without_tweak, version_tweak)
+    version_string = (
+        "{}-{}".format(without_tweak, version_extra)
+        if version_extra
+        else without_tweak
+    )
+    version_tweak_string = with_tweak
+    version_extended_string = "{}+{}".format(version_string, version_tweak)
+    build_version_name = (
+        "BUILD_VERSION"
+        if version_type == "KERNEL"
+        else version_type + "_BUILD_VERSION"
+    )
 
     template_dict = {
         "VERSION_TYPE": version_type,
         "ZEPHYR_VERSION_CODE": str(zephyr_version_code),
-        "KERNELVERSION": kernelversion_hex,
-        "KERNEL_VERSION_NUMBER": kernel_version_number_hex,
-        "KERNEL_VERSION_MAJOR": str(kernel_version_major),
-        "KERNEL_VERSION_MINOR": str(kernel_version_minor),
-        "KERNEL_PATCHLEVEL": str(kernel_patchlevel),
-        "KERNEL_VERSION_TWEAK": str(kernel_version_tweak),
-        "KERNEL_VERSION_STRING": kernel_version_string,
-        "KERNEL_VERSION_EXTENDED_STRING": kernel_version_extended_string,
-        "KERNEL_VERSION_TWEAK_STRING": kernel_version_tweak_string,
-        "KERNEL_VERSION_CUSTOMIZATION": "",
+        version_type + "VERSION": "0x%x" % version_num,
+        version_type + "_VERSION_NUMBER": "0x%x" % zephyr_version_code,
+        version_type + "_VERSION_MAJOR": str(version_major),
+        version_type + "_VERSION_MINOR": str(version_minor),
+        version_type + "_PATCHLEVEL": str(patchlevel),
+        version_type + "_VERSION_TWEAK": str(version_tweak),
+        version_type + "_VERSION_EXTRA": version_extra,
+        version_type + "_VERSION_STRING": version_string,
+        version_type + "_VERSION_EXTENDED_STRING": version_extended_string,
+        version_type + "_VERSION_TWEAK_STRING": version_tweak_string,
+        version_type + "_VERSION_CUSTOMIZATION": "",
         "BUILD_VERSION_NAME": build_version_name,
-        "BUILD_VERSION": "v" + kernel_version_string,
+        build_version_name: "v" + version_string,
     }
 
-    template_content = template_content.replace("#cmakedefine", "#define")
+    if version_type == "KERNEL":
+        template_content = template_content.replace("#cmakedefine", "#define")
+    else:
+        lines = []
+        for line in template_content.splitlines():
+            if line.startswith("#cmakedefine "):
+                macro_tok = line[len("#cmakedefine "):].split(" ", 1)[0].split("(", 1)[0]
+                lines.append("/* #undef %s */" % macro_tok)
+            else:
+                lines.append(line)
+        template_content = "\n".join(lines) + "\n"
 
     for variable, value in template_dict.items():
         template_content = template_content.replace("@" + variable + "@", value)
@@ -334,14 +352,25 @@ def _find_app_dirs(tracker, root, deps_files):
         if not stack:
             return found
         d, d_real = stack.pop()
+        entries = sorted(readdir(tracker, d), key = _basename)
+        has_prj_conf = False
+        for e in entries:
+            if e.basename == "prj.conf":
+                has_prj_conf = True
+                break
+        if has_prj_conf:
+            found.append(d)
         subdirs = []
-        for e in sorted(readdir(tracker, d), key = _basename):
+        for e in entries:
             name = e.basename
             if name == "out" or name == "__pycache__" or name.startswith("bazel-") or name.startswith("."):
                 continue
-            if name == "prj.conf":
-                found.append(d)
-            elif e.is_dir:
+            if has_prj_conf and name == "sysbuild":
+                # `<app>/sysbuild/<image>/prj.conf` holds sysbuild companion
+                # Kconfig fragments (probed by parse_sysbuild_metadata.py), not
+                # standalone top-level Zephyr applications.
+                continue
+            if e.is_dir:
                 e_real = d_real + "/" + name
                 if str(e.realpath) == e_real:
                     subdirs.append((e, e_real))
@@ -381,6 +410,7 @@ def _zephyr_setup_core_impl(mctx):
     boards_dir_labels = []
     modules_labels = []
     manual_boards = []
+    global_shields = []
     pin_labels = []
 
     zephyr_ws = Label("//:BUILD.bazel").workspace_name
@@ -395,6 +425,9 @@ def _zephyr_setup_core_impl(mctx):
             boards_dir_labels.extend(tag.boards_dirs)
             modules_labels.extend(tag.modules)
             manual_boards.extend(tag.manual_boards)
+            for sh in tag.shields:
+                if sh not in global_shields:
+                    global_shields.append(sh)
 
     for l in modules_labels + boards_dir_labels + apps_dir_labels + pin_labels:
         repo_root(tracker, l)
@@ -666,8 +699,11 @@ def _zephyr_setup_core_impl(mctx):
                 norm_app = normalize_app_label(app_pkg)
 
                 build_dir = find_nearest_build_file(mctx, app_path)
+                is_pkg_root = bool(build_dir and str(app_path.realpath) == str(build_dir.realpath))
+                if norm_app in discovered_apps and not is_pkg_root:
+                    continue
                 app_dir_label = app_pkg
-                if build_dir and str(app_path.realpath) != str(build_dir.realpath):
+                if build_dir and not is_pkg_root:
                     rel_from_build = str(app_path.realpath)[len(str(build_dir.realpath)):].strip("/")
                     app_dir_label = str(app_pkg).split(":")[0] + ":" + rel_from_build + "/prj.conf"
 
@@ -824,12 +860,29 @@ def _zephyr_setup_core_impl(mctx):
     seen_custom_repo_names = {}
     for repo in sysbuild_metadata.get("custom_repos", []):
         parent_app = repo["parent_app"]
+        parent_dir_lbl = discovered_apps_labels.get(parent_app, "")
+        parent_repo = parent_dir_lbl.split("//", 1)[0] if "//" in parent_dir_lbl else "@@"
+        raw_helper_label = repo["app_label"]
+        qual_helper_label = (
+            (parent_repo + raw_helper_label)
+            if raw_helper_label.startswith("//")
+            else raw_helper_label
+        )
+        helper_lbl = Label(qual_helper_label)
+        helper_norm = normalize_app_label(helper_lbl)
+        if helper_norm not in discovered_apps_labels:
+            helper_dir = get_dir_from_label(mctx, helper_lbl, tracker)
+            build_file = "BUILD" if helper_dir.get_child("BUILD").exists else "BUILD.bazel"
+            helper_build_label = str(helper_lbl.same_package_label(build_file))
+            discovered_apps_labels[helper_norm] = helper_build_label
+            if not helper_build_label.startswith(zephyr_packages_prefix):
+                oot_app_build_files[helper_build_label] = True
         resolved_conf_fragments = [
-            (parent_app + "/" + f) if not f.startswith("/") else f
+            f[2:].lstrip(":").replace(":", "/") if f.startswith("//") else ((parent_app + "/" + f) if not f.startswith("/") else f)
             for f in repo.get("conf_fragments", [])
         ]
         resolved_dtc_overlays = [
-            (parent_app + "/" + ov) if not ov.startswith("/") else ov
+            ov[2:].lstrip(":").replace(":", "/") if ov.startswith("//") else ((parent_app + "/" + ov) if not ov.startswith("/") else ov)
             for ov in repo.get("dtc_overlays", [])
         ]
 
@@ -858,6 +911,7 @@ def _zephyr_setup_core_impl(mctx):
             seen_custom_repo_names[resolved_name] = True
             resolved_repo = dict(repo)
             resolved_repo["name"] = resolved_name
+            resolved_repo["app_label"] = qual_helper_label
             resolved_repo["board_id"] = b_id
             resolved_repo["conf_fragments"] = resolved_conf_fragments
             resolved_repo["dtc_overlays"] = resolved_dtc_overlays
@@ -875,6 +929,7 @@ def _zephyr_setup_core_impl(mctx):
         "oot_dts_roots": [str(l) for l in boards_dir_labels],
         "package_to_boards": package_to_boards,
         "manual_boards": manual_boards,
+        "shields": global_shields,
         "board_toolchains": board_toolchains,
         "surviving_combinations": surviving_combinations,
         "sysbuild_metadata": sysbuild_metadata,
@@ -925,11 +980,14 @@ def _zephyr_setup_core_impl(mctx):
     index_content = "PACKAGE_TO_BOARDS = %r\n" % package_to_boards
     index_content += "REPO_NAME_TO_CANONICAL = %r\n" % repo_name_to_canonical
     index_content += "SYSBUILD_METADATA = %r\n" % sysbuild_metadata
-    safe_board_toolchains = {
-        board_id_to_safe[b]: board_toolchains[b.partition("@")[0]]
-        for b in board_index.keys()
-        if b.partition("@")[0] in board_toolchains
-    }
+    safe_board_toolchains = {}
+    for b in board_index.keys():
+        b_name, b_quals, _ = _parse_board_id(b)
+        base_b = b_name + ("/" + b_quals if b_quals else "")
+        if base_b in board_toolchains:
+            safe_board_toolchains[board_id_to_safe[b]] = board_toolchains[base_b]
+        elif b_name in board_toolchains:
+            safe_board_toolchains[board_id_to_safe[b]] = board_toolchains[b_name]
     index_content += "BOARD_TOOLCHAINS = %r\n" % safe_board_toolchains
 
     # The custom repos' fragment contents only matter to the configuration repositories, which
@@ -953,6 +1011,16 @@ def _zephyr_setup_core_impl(mctx):
         local_modules = local_modules,
     )
 
+    # WARNING: @zephyr_kconfig//:CONFIG_* flags are internal outputs populated by
+    # per-(app, board) @zc_* platform(flags = ...) definitions during zephyr_transition.
+    # NEVER pass --@zephyr_kconfig//:CONFIG_*=... on the Bazel CLI or in .bazelrc:
+    # zephyr_transition intentionally omits the ~10,000 Kconfig flags from
+    # transition(inputs = ...) to preserve Skyframe performance, so transitioned
+    # zephyr_app targets take their Kconfig values exclusively from @zc_*'s evaluated
+    # .config / autoconf.h (silently ignoring CLI --@zephyr_kconfig// overrides and
+    # causing split-brain builds against autoconf.h). Always set Kconfig options via
+    # prj.conf, boards/<board>.conf, or sysbuild fragments instead.
+    #
     # The order the schema generator used to see these in, from state.json (sorted keys): board
     # packages by first appearance in board_index, and auto-linked modules by name.
     board_dirs = {board_index[b]: True for b in sorted(board_index.keys())}.keys()
@@ -972,6 +1040,13 @@ def _get_parent_platform(pkg, board_id):
     board_family, slash, variant = clean_board_id.partition("/")
     target_name = variant.replace("/", "_") if slash else clean_board_id
     return pkg + ":" + target_name
+
+def _lookup_board_toolchain(board_toolchains, board_id):
+    b_name, b_quals, _ = _parse_board_id(board_id)
+    base_b = b_name + ("/" + b_quals if b_quals else "")
+    if base_b in board_toolchains:
+        return board_toolchains[base_b]
+    return board_toolchains.get(b_name, "")
 
 def _zephyr_setup_apps_impl(mctx):
     """Implementation of zephyr_setup_apps module extension."""
@@ -999,6 +1074,7 @@ def _zephyr_setup_apps_impl(mctx):
     repo_name_to_canonical = {}
     board_id_to_safe = {b: sanitize_board_id(b) for b in board_index.keys()}
     board_toolchains = state.get("board_toolchains", {})
+    global_shields = state.get("shields", [])
     board_overlay_keys_cache = {}
     surviving_combinations = state["surviving_combinations"]
     for app_pkg, boards in surviving_combinations.items():
@@ -1016,7 +1092,10 @@ def _zephyr_setup_apps_impl(mctx):
             raw_meta = state.get("sysbuild_metadata", {}).get("raw_metadata", {}).get(app_pkg, {})
             safe_b = board_id_to_safe[board_id]
             board_overlays_map = raw_meta.get("board_overlays", {})
+            board_conf_frags_map = raw_meta.get("board_conf_fragments", {})
+            board_shields_map = raw_meta.get("board_shields", {})
             dtc_overlays = list(raw_meta.get("overlays", []))
+            conf_fragments = list(raw_meta.get("conf_fragments", []))
             if board_id not in board_overlay_keys_cache:
                 board_name, qualifiers, board_rev = _parse_board_id(board_id)
                 board_overlay_keys_cache[board_id] = [
@@ -1028,12 +1107,27 @@ def _zephyr_setup_apps_impl(mctx):
                 for ov in board_overlays_map.get(k, []):
                     if ov not in dtc_overlays:
                         dtc_overlays.append(ov)
+                for cf in board_conf_frags_map.get(k, []):
+                    if cf not in conf_fragments:
+                        conf_fragments.append(cf)
 
             app_dir_label = discovered_apps.get(app_pkg, "")
             if app_dir_label.startswith("@") and not app_dir_label.startswith("@@//"):
                 resolved_app_label = app_dir_label.split(":")[0] + ":" + app_pkg
             else:
                 resolved_app_label = "//" + app_pkg if not app_pkg.startswith("//") else app_pkg
+
+            is_bootloader_pkg = (
+                "mcuboot" in app_dir_label.lower() and app_pkg.endswith("boot/zephyr")
+            )
+            shields = [] if is_bootloader_pkg else list(global_shields)
+            for sh in raw_meta.get("shields", []):
+                if sh not in shields:
+                    shields.append(sh)
+            for k in overlay_keys:
+                for sh in board_shields_map.get(k, []):
+                    if sh not in shields:
+                        shields.append(sh)
 
             gen_zephyr_config(
                 name = repo_name,
@@ -1042,9 +1136,11 @@ def _zephyr_setup_apps_impl(mctx):
                 board_id = board_id,
                 board_dir = board_index.get(board_id, ""),
                 parent_platform = parent_platform,
+                conf_fragments = conf_fragments,
                 extra_kconfig = main_fragment,
                 dtc_overlays = dtc_overlays,
-                toolchain_variant = board_toolchains.get(board_id.partition("@")[0], ""),
+                shields = shields,
+                toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
             )
             all_repo_names.append(repo_name)
             repo_name_to_canonical[repo_name] = repo_prefix + repo_name
@@ -1068,8 +1164,10 @@ def _zephyr_setup_apps_impl(mctx):
             parent_platform = parent_platform,
             conf_fragments = repo["conf_fragments"],
             dtc_overlays = repo.get("dtc_overlays", []),
+            shields = repo.get("shields", []),
             extra_kconfig = repo.get("extra_kconfig", ""),
-            toolchain_variant = board_toolchains.get(board_id.partition("@")[0], ""),
+            helper_name = repo.get("helper_name", ""),
+            toolchain_variant = _lookup_board_toolchain(board_toolchains, board_id),
         )
         all_repo_names.append(repo["name"])
         repo_name_to_canonical[repo["name"]] = repo_prefix + repo["name"]
@@ -1082,6 +1180,7 @@ _env = tag_class(
         "boards_dirs": attr.label_list(),
         "modules": attr.label_list(),
         "manual_boards": attr.string_list(),
+        "shields": attr.string_list(),
         "pin_files": attr.label_list(
             doc = "Extra files in the main workspace that pin the content of fetched " +
                   "repositories (e.g. lock files read by other module extensions). Files " +

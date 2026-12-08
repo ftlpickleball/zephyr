@@ -64,8 +64,11 @@ filegroup(
 syscall_library_files(
     name = "syscall_files",
     client_files = [":syscall_client_files"],
-    # Files from drivers/ and subsys/net/ should be added here if needed.
-    scan_files = ["//include:all"],
+    scan_files = [
+        "//include:all",
+        "//drivers:syscall_scan_files",
+        "//subsys/net:syscall_scan_files",
+    ],
 )
 
 cc_library(

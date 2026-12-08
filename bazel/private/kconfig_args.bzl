@@ -51,6 +51,7 @@ def get_kconfig_args(
         board_dir = None,
         parent_platform = None,
         app_name = None,
+        helper_name = None,
         board_dirs = [],
         oot_dts_roots = [],
         build_files = [],
@@ -59,6 +60,7 @@ def get_kconfig_args(
         conf_fragments = [],
         forced_conf_fragments = [],
         dtc_overlays = [],
+        shields = [],
         toolchain_variant = None):
     args = [
         str(script),
@@ -81,6 +83,8 @@ def get_kconfig_args(
         args.extend(["--parent-platform", str(parent_platform)])
     if app_name:
         args.extend(["--app-name", app_name])
+    if helper_name:
+        args.extend(["--helper-name", helper_name])
 
     if board_dirs:
         args.append("--board-dirs")
@@ -114,6 +118,10 @@ def get_kconfig_args(
     if dtc_overlays:
         args.append("--dtc-overlays")
         args.extend(dtc_overlays)
+
+    if shields:
+        args.append("--shields")
+        args.extend(shields)
 
     if toolchain_variant:
         args.extend(["--toolchain-variant", toolchain_variant])

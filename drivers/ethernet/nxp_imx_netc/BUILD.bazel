@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("@bazel_skylib//lib:selects.bzl", "selects")
+load("//bazel:cc.bzl", "zephyr_cc_library")
+
+package(default_visibility = ["//:__subpackages__"])
+
+selects.config_setting_group(
+    name = "eth_nxp_imx_netc_blk",
+    match_all = [
+        "@zephyr_kconfig//:CONFIG_ETH_NXP_IMX_NETC=true",
+        "@zephyr_kconfig//:CONFIG_DT_HAS_NXP_IMX_NETC_BLK_CTRL_ENABLED=true",
+    ],
+)
+
+zephyr_cc_library(
+    name = "nxp_imx_netc",
+    srcs = select({
+        "//conditions:default": [],
+        "@zephyr_kconfig//:CONFIG_ETH_NXP_IMX_NETC=true": [
+            "eth_nxp_imx_netc.c",
+            "eth_nxp_imx_netc_psi.c",
+        ],
+    }) + select({
+        "//conditions:default": [],
+        ":eth_nxp_imx_netc_blk": [
+            "eth_nxp_imx_netc_blk.c",
+        ],
+    }),
+    hdrs = glob(
+        ["*.h"],
+        allow_empty = True,
+    ),
+    deps = [
+        "//drivers/ethernet:hdrs",
+        "//subsys/net/l2:hdrs",
+    ],
+)

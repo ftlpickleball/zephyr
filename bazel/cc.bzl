@@ -898,6 +898,66 @@ def _zephyr_cc_binary(*, name, deps = [], **kwargs):
         **kwargs
     )
 
+def _zephyr_check_init_priorities_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".ok")
+    if (
+        not ctx.attr.enabled or
+        not ctx.file.elf or
+        not ctx.file.edt_pickle or
+        ctx.file.edt_pickle.basename == "empty.h"
+    ):
+        ctx.actions.write(output = out, content = "")
+        return [
+            DefaultInfo(files = depset([out])),
+            OutputGroupInfo(_validation = depset([out])),
+        ]
+
+    # check_init_priorities.py resolves --edt-pickle relative to elf_file.parent
+    # unless an absolute path is given. Compute a relative prefix back to the
+    # execroot so the action remains hermetic without invoking a shell.
+    elf_dir = ctx.file.elf.dirname
+    rel_to_execroot = ("../" * len(elf_dir.split("/"))) if elf_dir else ""
+    rel_edt_pickle = rel_to_execroot + ctx.file.edt_pickle.path
+
+    ctx.actions.run(
+        outputs = [out],
+        inputs = [ctx.file.elf, ctx.file.edt_pickle],
+        executable = ctx.executable._tool,
+        arguments = [
+            "--elf-file=" + ctx.file.elf.path,
+            "--edt-pickle=" + rel_edt_pickle,
+            "--output=" + out.path,
+        ],
+        mnemonic = "ZephyrCheckInitPriorities",
+        progress_message = "Checking device init priorities for %s" % ctx.file.elf.short_path,
+    )
+    return [
+        DefaultInfo(files = depset([out])),
+        OutputGroupInfo(_validation = depset([out])),
+    ]
+
+_zephyr_check_init_priorities = rule(
+    implementation = _zephyr_check_init_priorities_impl,
+    attrs = {
+        "elf": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "edt_pickle": attr.label(
+            allow_single_file = True,
+            mandatory = True,
+        ),
+        "enabled": attr.bool(default = False),
+        "_tool": attr.label(
+            cfg = "exec",
+            default = Label("//scripts/build:check_init_priorities"),
+            executable = True,
+        ),
+    },
+)
+
+zephyr_check_init_priorities = _zephyr_check_init_priorities
+
 def _zephyr_app_impl(ctx):
     # The transition has been applied to this target.
     # We depend on the actual binary, which will now be built in the transitioned configuration.
@@ -967,6 +1027,7 @@ _zephyr_app_rule = rule(
         "app_label": attr.string(mandatory = True),
         "binary": attr.label(),
         "target": attr.label(),
+        "validation": attr.label(allow_single_file = True),
         "runners_yaml": attr.label(allow_single_file = True),
         "config_file": attr.label(allow_single_file = True),
         "bootstrapper_template": attr.label(
@@ -1011,6 +1072,7 @@ _zephyr_app_elf = rule(
             cfg = "target",
             allow_single_file = True,
         ),
+        "validation": attr.label(allow_single_file = True),
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
@@ -1044,6 +1106,7 @@ _zephyr_app_bin = rule(
             cfg = "target",
             allow_single_file = True,
         ),
+        "validation": attr.label(allow_single_file = True),
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",
         ),
@@ -1085,6 +1148,20 @@ def zephyr_app(*, name, app_label = None, **kwargs):
         **kwargs
     )
 
+    init_priorities_target = name + "_check_init_priorities"
+    _zephyr_check_init_priorities(
+        name = init_priorities_target,
+        elf = ":" + binary_name,
+        edt_pickle = Label("//:edt_pickle"),
+        enabled = select({
+            Label("@zephyr_kconfig//:CONFIG_CHECK_INIT_PRIORITIES=true"): True,
+            "//conditions:default": False,
+        }),
+        tags = internal_tags,
+        target_compatible_with = target_compatible_with,
+        testonly = testonly,
+    )
+
     bin_target = name + "_bin_gen"
     elf_to_bin(
         name = bin_target,
@@ -1098,6 +1175,7 @@ def zephyr_app(*, name, app_label = None, **kwargs):
         name = name + ".bin",
         app_label = app_label,
         bin = _if_zephyr_platform(":" + bin_target),
+        validation = _if_zephyr_platform(":" + init_priorities_target),
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
@@ -1130,6 +1208,7 @@ def zephyr_app(*, name, app_label = None, **kwargs):
         app_label = app_label,
         binary = _if_zephyr_platform(":" + binary_name),
         target = _if_zephyr_platform(":" + binary_name),
+        validation = _if_zephyr_platform(":" + init_priorities_target),
         runners_yaml = _if_zephyr_platform(":" + runners_yaml_name),
         config_file = _if_zephyr_platform(":" + name + "_copy_config"),
         bootstrapper_template = _if_zephyr_platform(
@@ -1148,6 +1227,7 @@ def zephyr_app(*, name, app_label = None, **kwargs):
         name = name + ".elf",
         app_label = app_label,
         binary = _if_zephyr_platform(":" + binary_name),
+        validation = _if_zephyr_platform(":" + init_priorities_target),
         tags = tags,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
