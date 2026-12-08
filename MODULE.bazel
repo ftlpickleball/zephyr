@@ -324,15 +324,15 @@ new_git_repository(
 )
 
 # BEGIN vendor_sdk (managed by scripts/ftlp/vendor_sync.py; do not hand-edit)
-# NCS v3.4.2: sdk-zephyr VERSION 4.4.2 matches this tree.
+# NCS v3.4.3: sdk-zephyr VERSION 4.4.2 matches this tree.
 http_archive(
     name = "nrfxlib",
     build_file = "//modules/nordic_sdk:nrfxlib.BUILD",
     patch_args = ["-p1"],
     patches = ["//modules/nordic_sdk:nrfxlib.patch"],
-    sha256 = "6c0e66fcf818c6223eb4692291f448e4f94784e0921111582da7f8470ae05213",
-    strip_prefix = "sdk-nrfxlib-3.4.2",
-    urls = ["https://github.com/nrfconnect/sdk-nrfxlib/archive/refs/tags/v3.4.2.tar.gz"],
+    sha256 = "7ba1480519e737bee2a017d999317b30d7d090eaf4e1002159820d688f3775f2",
+    strip_prefix = "sdk-nrfxlib-3.4.3",
+    urls = ["https://github.com/nrfconnect/sdk-nrfxlib/archive/refs/tags/v3.4.3.tar.gz"],
 )
 
 http_archive(
@@ -340,9 +340,9 @@ http_archive(
     build_file = "//modules/nordic_sdk:sdk_nrf.BUILD",
     patch_args = ["-p1"],
     patches = ["//modules/nordic_sdk:sdk_nrf.patch"],
-    sha256 = "641694af023f6a7b57062e5e4ae9ee8aa7069d22a8cd7bf4808f5fb1662af1cd",
-    strip_prefix = "sdk-nrf-3.4.2",
-    urls = ["https://github.com/nrfconnect/sdk-nrf/archive/refs/tags/v3.4.2.tar.gz"],
+    sha256 = "8de0f475445c6d612ec02832be455162c1cfadd6405a1c418aaded05062e29f5",
+    strip_prefix = "sdk-nrf-3.4.3",
+    urls = ["https://github.com/nrfconnect/sdk-nrf/archive/refs/tags/v3.4.3.tar.gz"],
 )
 
 http_archive(
@@ -358,9 +358,9 @@ http_archive(
 http_archive(
     name = "lsm6dsk320x_pid",
     build_file = "//modules/st_pid:lsm6dsk320x_pid.BUILD",
-    sha256 = "45384b5d9d6cb4fefdfae523b386f4583db026c951d0f573c69719552a67f7c6",
-    strip_prefix = "lsm6dsk320x-pid-4bd4ed32e7d5f2873e73f96f695ec836afcd27a9",
-    urls = ["https://github.com/STMicroelectronics/lsm6dsk320x-pid/archive/4bd4ed32e7d5f2873e73f96f695ec836afcd27a9.tar.gz"],
+    sha256 = "ab4e20777881f942aa01559a9d66da232b84a8cb2ba34b0093e591735cd672d1",
+    strip_prefix = "lsm6dsk320x-pid-93106b67728038154e8e2f7e61956818cbfd5f91",
+    urls = ["https://github.com/STMicroelectronics/lsm6dsk320x-pid/archive/93106b67728038154e8e2f7e61956818cbfd5f91.tar.gz"],
 )
 # END vendor_sdk
 
